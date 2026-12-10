@@ -1,7 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { tasksOf } from '@cc-desk-tunnel/protocol';
-import { EXIT, Follow, exitOf, findSession, follow, said, subscribe, takenUp } from './agent.mjs';
+import {
+  EXIT,
+  Follow,
+  exitOf,
+  findSession,
+  follow,
+  readTerminalDelivery,
+  said,
+  subscribe,
+  takenUp,
+  terminalStop,
+} from './agent.mjs';
 import { t } from './i18n.mjs';
 
 // The commands of ccdt for programs and other agents: `ccdt -p` as `claude -p` is written, and the commands that
@@ -77,6 +88,8 @@ export function next(result) {
         : t('cli:next.failed');
     case 'cancelled':
       return t('cli:next.cancelled');
+    case 'unknown':
+      return t('cli:next.terminalUnknown');
     case 'awaiting_terminal':
       return t('cli:next.terminalWaiting', { id });
     case 'queue_paused':
@@ -98,6 +111,14 @@ function print(context, result, format) {
     const words = next(result);
     if (words) context.err(words);
   }
+  return exitOf(result.state);
+}
+
+function printResult(context, result, format) {
+  if (format !== 'stream-json') return print(context, result, format);
+  context.out(JSON.stringify({ type: 'result', ...result }));
+  const words = next(result);
+  if (words) context.err(words);
   return exitOf(result.state);
 }
 
@@ -139,26 +160,19 @@ async function await_(
   service,
   session,
   since,
-  { format, timeoutMs, past, answered, queued } = {},
+  { format, timeoutMs, past, answered, deliveryId, queued } = {},
 ) {
-  const followed = new Follow(session.id, since);
+  const followed = new Follow(session.id, since, !!(deliveryId || queued));
   if (answered) followed.answered.add(answered);
   const deadline = timeoutMs ? Date.now() + timeoutMs : undefined;
   const onEvent = format === 'stream-json' ? streamer(context) : undefined;
   for (let wait = 1000; ; wait = Math.min(wait * 2, 15000)) {
     try {
-      const stop = await follow(service, followed, { deadline, past, onEvent, queued });
+      const stop = await follow(service, followed, { deadline, past, onEvent, deliveryId, queued });
       await context.release(service);
-      // What still waits in the session's queue, to go as turns of their own.
       const waiting = service.sessions.get(session.id)?.queued;
       const result = { ...followed.result(stop), ...(waiting ? { queued: waiting } : {}) };
-      if (format === 'stream-json') {
-        context.out(JSON.stringify({ type: 'result', ...result }));
-        const words = next(result);
-        if (words) context.err(words);
-        return exitOf(result.state);
-      }
-      return print(context, result, format);
+      return printResult(context, result, format);
     } catch (error) {
       if (error.exit !== EXIT.connection || !service.ended) throw error;
       context.err(t('cli:task.reconnecting'));
@@ -223,17 +237,39 @@ export async function printTask(context, values, prompt) {
     };
   }
   await configure(service, session, values);
-  // A queued message waits for the terminal to close, as the service keeps it.
-  const terminal = values.queue ? undefined : held(service, session);
-  if (!terminal) service = await context.keep(service, session);
-  const since = values.queue
-    ? await queue(service, session, text)
-    : await sendTo(service, session, text, terminal);
-  if (terminal?.activity === 'idle') await takenUp(service, session.id);
+  if (values.queue || !held(service, session)) service = await context.keep(service, session);
+  const { requestId, terminal } = values.queue
+    ? { requestId: await queue(service, session, text) }
+    : await sendTo(service, session, text);
+  if (terminal?.activity === 'idle' && !terminal.delivery) await takenUp(service, session.id);
+  if (terminal?.delivery) {
+    const stop = terminalStop(terminal);
+    if (
+      stop?.state === 'awaiting_terminal' ||
+      stop?.state === 'unknown' ||
+      stop?.state === 'cancelled'
+    ) {
+      await context.release(service);
+      return printResult(context, new Follow(session.id).result(stop), format);
+    }
+    if (!values.bg)
+      return await await_(context, service, session, terminal.delivery.requestId, {
+        format,
+        timeoutMs: timeoutOf(values),
+        deliveryId: terminal.delivery.requestId,
+      });
+  }
   if (values.bg) {
     // A run on this computer needs its execution channel: another connection of it keeps it from here on.
     await context.release(service);
-    const result = { session_id: session.id, state: 'running', result: '' };
+    const result = {
+      session_id: session.id,
+      state: 'running',
+      result: '',
+      ...(terminal?.delivery
+        ? { delivery_id: terminal.delivery.requestId, delivery_stage: terminal.delivery.stage }
+        : {}),
+    };
     if (format === 'text') context.out(session.id);
     else context.out(JSON.stringify(result));
     context.err(
@@ -241,7 +277,7 @@ export async function printTask(context, values, prompt) {
     );
     return EXIT.done;
   }
-  return await await_(context, service, session, since, {
+  return await await_(context, service, session, terminal ? undefined : requestId, {
     format,
     timeoutMs: timeoutOf(values),
     queued: values.queue,
@@ -254,18 +290,21 @@ function held(service, session) {
   return run?.surface === 'terminal' ? run : undefined;
 }
 
-// A message to the session: into the terminal of ccdt it is open in, as if typed there, or to Claude through the
-// service, with the ID its run's events follow from.
-async function sendTo(service, session, text, terminal) {
-  if (!terminal)
-    return (await service.request({ type: 'message.send', sessionId: session.id, text })).requestId;
-  await service.request({
-    type: 'terminal.send',
-    sessionId: session.id,
-    terminalId: terminal.id,
-    text,
-  });
-  return undefined;
+// The response says where a send went. A terminal turn has no SDK message UUID.
+async function sendTo(service, session, text) {
+  const command = { type: 'message.send', sessionId: session.id, text };
+  if (service.runtime !== 'tui') return service.request(command);
+  const requestId = randomUUID();
+  try {
+    return await service.request({ ...command, requestId });
+  } catch (error) {
+    if (!service.ended) throw error;
+    // The service may have committed the send before the socket closed. Never repeat it.
+    return {
+      requestId,
+      terminal: { delivery: { requestId, stage: 'unknown', reason: 'outcome_unknown' } },
+    };
+  }
 }
 
 // A message put in the session's queue, to go as a turn of its own once those before it are done; at once if
@@ -385,23 +424,59 @@ export async function tell(context, values, ref, text) {
   if (!text.trim()) throw said(t('cli:task.noTell'));
   let { service, session } = await opened(context, ref, true);
   if (values.queue) return await tellQueued(context, values, service, session, text.trim());
-  const terminal = held(service, session);
-  if (terminal) {
-    // While Claude works, its CLI takes the message up in the turn under way, as it does what is typed then.
-    const joined = terminal.activity !== 'idle';
-    await sendTo(service, session, text.trim(), terminal);
-    if (!joined) await takenUp(service, session.id);
+  if (!held(service, session)) service = await context.keep(service, session);
+  const running = !!session.activeRun;
+  let { terminal } = await sendTo(service, session, text.trim());
+  if (terminal?.delivery) {
+    const deliveryId = terminal.delivery.requestId;
+    let stop = terminalStop(terminal, true);
+    const until = Date.now() + 12_000;
+    while (!stop && Date.now() < until) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        ({ terminal } = await service.request({
+          type: 'terminal.delivery.get',
+          sessionId: session.id,
+          deliveryId,
+        }));
+      } catch (error) {
+        if (service.ended) break;
+        throw error;
+      }
+      stop = terminalStop(terminal, true);
+    }
+    if (!stop || !['running', 'completed'].includes(stop.state)) {
+      await context.release(service);
+      return print(
+        context,
+        new Follow(session.id).result(stop ?? { state: 'unknown' }),
+        values.json ? 'json' : 'text',
+      );
+    }
     await context.release(service);
+    if (values.json)
+      context.out(
+        JSON.stringify({
+          session_id: session.id,
+          sent: true,
+          joined: false,
+          terminal: true,
+          delivery_id: deliveryId,
+          delivery_stage: terminal.delivery.stage,
+        }),
+      );
+    context.err(t('cli:task.toTerminal', { id: short(session.id) }));
+    return EXIT.done;
+  }
+  if (terminal?.activity === 'idle') await takenUp(service, session.id);
+  await context.release(service);
+  if (terminal) {
+    const joined = terminal.activity !== 'idle';
     if (values.json)
       context.out(JSON.stringify({ session_id: session.id, sent: true, joined, terminal: true }));
     context.err(t(joined ? 'cli:task.added' : 'cli:task.toTerminal', { id: short(session.id) }));
     return EXIT.done;
   }
-  // Whether it joins a turn under way, as the session was before it was sent.
-  const running = !!session.activeRun;
-  service = await context.keep(service, session);
-  await sendTo(service, session, text.trim());
-  await context.release(service);
   if (values.json)
     context.out(JSON.stringify({ session_id: session.id, sent: true, joined: running }));
   context.err(
@@ -415,17 +490,33 @@ export async function tell(context, values, ref, text) {
 async function tellQueued(context, values, service, session, text) {
   const now = !session.activeRun && !session.queued;
   service = await context.keep(service, session);
-  await queue(service, session, text);
+  const wasTui = service.runtime === 'tui';
+  const itemId = await queue(service, session, text);
+  const tui = wasTui || service.runtime === 'tui';
+  const terminal = tui && (await readTerminalDelivery(service, session.id, itemId, true));
+  const delivery = terminal?.delivery;
+  const stop = terminal && terminalStop(terminal, true);
   // The service tells every window of the queue before it answers.
   const queued = service.sessions.get(session.id)?.queued;
   await context.release(service);
+  if (stop && !['running', 'completed'].includes(stop.state)) {
+    const result = new Follow(session.id).result(stop);
+    if (queued) result.queued = queued;
+    return print(context, result, values.json ? 'json' : 'text');
+  }
+  const sent = tui ? !!delivery : now;
   const id = short(session.id);
   if (values.json)
     context.out(
-      JSON.stringify({ session_id: session.id, sent: now, ...(queued ? { queued } : {}) }),
+      JSON.stringify({
+        session_id: session.id,
+        sent,
+        ...(delivery ? { delivery_id: itemId, delivery_stage: delivery.stage } : {}),
+        ...(queued ? { queued } : {}),
+      }),
     );
   context.err(
-    now
+    sent
       ? `${t('cli:task.told', { id })}${context.carried(session) ? '' : `\n${uncarried()}`}`
       : t(queued?.paused ? 'cli:task.queuedPaused' : 'cli:task.queued', {
           id,

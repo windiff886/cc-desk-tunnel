@@ -572,6 +572,7 @@ test('the terminal settings add the hooks to the provider settings, readable onl
   if (process.platform !== 'win32') assert.equal(statSync(settings).mode & 0o777, 0o600);
   assert.equal(written.statusLine, undefined);
   assert.equal(written.idleCompaction, undefined);
+  assert.equal(written.tui, undefined);
   // The CLI compacts an idle conversation by the service's setting, beside the provider's environment.
   terminalSettings(settings, hooks, provider, undefined, undefined, {
     enabled: false,
@@ -584,6 +585,34 @@ test('the terminal settings add the hooks to the provider settings, readable onl
     ANTHROPIC_BASE_URL: 'https://example.test',
     CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS: '150000',
   });
+});
+
+test('managed terminal flag settings request classic without changing hand-opened settings', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'ccdt-tui-settings-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const provider = join(directory, 'provider.json');
+  const user = join(directory, 'user.json');
+  const settings = join(directory, 'terminal.json');
+  const hooks = join(directory, 'terminal.hooks');
+  const preference = JSON.stringify({ tui: 'fullscreen' });
+  writeFileSync(provider, preference);
+  writeFileSync(user, preference);
+  terminalSettings(settings, hooks, provider, undefined, user);
+  assert.equal(JSON.parse(readFileSync(settings, 'utf8')).tui, 'fullscreen');
+  terminalSettings(
+    settings,
+    hooks,
+    provider,
+    undefined,
+    user,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  assert.equal(JSON.parse(readFileSync(settings, 'utf8')).tui, 'default');
+  assert.equal(readFileSync(user, 'utf8'), preference);
+  assert.equal(readFileSync(provider, 'utf8'), preference);
 });
 
 test("the terminal status line keeps what the CLI hands it, and still shows the user's own", (t) => {
@@ -658,6 +687,8 @@ test('the hooks file is read as it grows, and says what the CLI is doing', (t) =
   );
   assert.equal(terminalActivity({ hook_event_name: 'PostToolUse' }), 'working');
   assert.equal(terminalActivity({ hook_event_name: 'PermissionRequest' }), 'waiting');
+  assert.equal(terminalActivity({ hook_event_name: 'Elicitation' }), 'waiting');
+  assert.equal(terminalActivity({ hook_event_name: 'StopFailure' }), 'idle');
 });
 
 // A removal on one of the user's computers that the CLI's own check would ask about there: the terminal's CLI runs the
@@ -685,10 +716,12 @@ test("a terminal's settings have the CLI ask about a removal on one of the user'
     // The user's settings, which Claude can write too, cannot turn it off.
     assert.equal(written.disableAllHooks, false);
     const hooks = written.hooks.PreToolUse;
-    assert.equal(hooks.length, 2);
-    assert.equal(hooks[0].matcher, 'Edit');
-    assert.equal(hooks[1].matcher, 'Bash|Monitor');
-    const command: string = hooks[1].hooks[0].command;
+    assert.deepEqual(
+      hooks.map(({ matcher }: { matcher: string }) => matcher),
+      ['Edit', 'Bash|Monitor|Agent|Task|Workflow', 'Bash|Monitor'],
+    );
+    assert.match(hooks[1].hooks[0].command, /terminal\.hooks/);
+    const command: string = hooks[2].hooks[0].command;
     if (process.platform === 'win32') return;
     const answer = (script: string) =>
       execFileSync('sh', ['-c', command], {

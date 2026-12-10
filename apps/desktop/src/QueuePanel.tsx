@@ -44,6 +44,7 @@ export default function QueuePanel({
   hold,
   resume,
   disabled,
+  sendNowBlocked,
   request,
 }: {
   queue: MessageQueue;
@@ -51,6 +52,7 @@ export default function QueuePanel({
   hold?: 'paused' | 'terminal' | 'background';
   resume: () => void;
   disabled: boolean;
+  sendNowBlocked?: string;
   request: (command: PanelCommand, withdrawn?: string) => Promise<boolean>;
 }) {
   const t = useT();
@@ -207,8 +209,8 @@ export default function QueuePanel({
               <>
                 <IconButton
                   className="queue-direct"
-                  title={t('session:queue.now')}
-                  disabled={disabled}
+                  title={sendNowBlocked ?? t('session:queue.now')}
+                  disabled={disabled || !!sendNowBlocked}
                   onClick={() => send(item)}
                 >
                   <CornerDownLeft />
@@ -250,7 +252,12 @@ export default function QueuePanel({
             ...(selected.compact
               ? []
               : [
-                  { label: t('session:queue.now'), run: () => send(selected) },
+                  {
+                    label: t('session:queue.now'),
+                    disabled: !!sendNowBlocked,
+                    detail: sendNowBlocked,
+                    run: () => send(selected),
+                  },
                   { label: t('session:queue.withdraw'), run: () => edit(selected) },
                 ]),
             { label: t('session:action.delete'), run: () => remove(selected) },

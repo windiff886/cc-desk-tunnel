@@ -13,6 +13,7 @@ import {
   type ServerMessage,
 } from '@cc-desk-tunnel/protocol';
 import { createProxyServer } from '../src/server.ts';
+import { writeRuntime } from '../src/runtime.ts';
 import { browserActivity, browserCommands } from '../src/web-commands.ts';
 import { terminalArguments } from '../src/native-terminal.ts';
 import { totp } from '../src/web-totp.ts';
@@ -506,6 +507,7 @@ test('background read types do not renew activity; a browser opens no terminal b
   }
   assert.equal(browserActivity.has('message.send'), true);
   assert.equal(browserCommands.has('terminal.open'), false);
+  assert.equal(browserCommands.has('runtime.set'), false);
   assert.equal(browserCommands.has('terminal.close'), true);
   assert.equal(browserActivity.has('terminal.close'), true);
   assert.equal(browserCommands.has('terminal.send'), true);
@@ -591,4 +593,47 @@ test('activity cannot revive an idle-expired or absolutely expired browser sessi
       undefined,
     );
   }
+});
+
+test('in TUI mode a browser reads history but cannot change the runtime or send any kind of turn', async (t) => {
+  const f = await fixture(t);
+  const desktop = await f.desktop();
+  await desktop.request({ type: 'web.settings.update', values: { enabled: true } });
+  const logged = await f.login();
+  const { client: before } = await f.browser(logged.cookie);
+  const made = await before.request({ type: 'server.session.create', title: 'browser history' });
+  assert.ok(made.ok && made.sessionId);
+  assert.equal(
+    (await before.request({ type: 'message.send', sessionId: made.sessionId, text: 'sdk' })).ok,
+    true,
+  );
+  await before.wait(
+    (m) => m.type === 'session.updated' && m.session.id === made.sessionId && !m.session.activeRun,
+  );
+
+  writeRuntime(f.dataDir, 'tui');
+  await f.restart();
+  const { client, ready } = await f.browser(logged.cookie);
+  assert.equal(ready.type === 'ready' && ready.runtime, 'tui');
+  assert.equal(
+    (await client.request({ type: 'runtime.set', runtime: 'sdk' })).code,
+    'web_forbidden',
+  );
+  for (const command of [
+    { type: 'message.send', text: 'tui' },
+    { type: 'run.continue' },
+    { type: 'session.compact' },
+    { type: 'terminal.send', terminalId: randomUUID(), text: 'tui' },
+    { type: 'queue.add', itemId: randomUUID(), text: 'tui' },
+    { type: 'queue.send', itemId: randomUUID() },
+    { type: 'queue.resume' },
+  ])
+    assert.equal(
+      (await client.request({ ...command, sessionId: made.sessionId })).code,
+      'runtime_browser',
+    );
+  assert.equal(
+    (await client.request({ type: 'session.subscribe', sessionId: made.sessionId })).ok,
+    true,
+  );
 });

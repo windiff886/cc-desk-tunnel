@@ -53,6 +53,7 @@
   "dayBox": "{{day}}",
   "message": "[Scheduled task “{{name}}” · due {{time}}]",
   "outcome": {
+    "awaitingTerminal": "The terminal needs your attention. The message is still pending.",
     "sent": "sent",
     "missed": "missed the run at {{time}}",
     "failed": "not sent",

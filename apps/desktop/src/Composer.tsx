@@ -96,6 +96,7 @@ export default function Composer({
   enqueue,
   queueKey,
   enterQueues,
+  queueOnly,
   queuePanel,
   resume,
   compact,
@@ -144,6 +145,7 @@ export default function Composer({
   queueKey: string;
   // While a run goes on, Enter and the send button queue the draft, and the queue key and a hold send it at once.
   enterQueues: boolean;
+  queueOnly?: boolean;
   queuePanel: ReactNode;
   // Continues an interrupted turn or a paused queue when the draft is empty.
   resume?: () => void;
@@ -163,8 +165,8 @@ export default function Composer({
   const running = !!session.activeRun && session.activeRun.surface !== 'terminal';
   // While a run goes on, Enter and a click send one way and the queue key and a hold the other.
   const sendNow = () => send();
-  const first = running && enterQueues ? enqueue : sendNow;
-  const second = running && enterQueues ? sendNow : enqueue;
+  const first = queueOnly || (running && enterQueues) ? enqueue : sendNow;
+  const second = !queueOnly && running && enterQueues ? sendNow : enqueue;
   const [holding, setHolding] = useState(false);
   const holdTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   // A press that was held is no click, whether it counted or not.
@@ -174,7 +176,7 @@ export default function Composer({
       clearTimeout(holdTimer.current);
       setHolding(false);
     },
-    [running],
+    [running, queueOnly],
   );
   function press() {
     held.current = false;
@@ -236,12 +238,13 @@ export default function Composer({
             key: 'compact',
             icon: <Shrink />,
             title: t('session:composer.compact'),
-            detail: running
-              ? t('session:queue.compactAfter')
-              : metrics?.context
-                ? t('session:composer.contextUsed', { percent: metrics.context.percentage })
-                : '/compact',
-            disabled: running ? inputDisabled : !canCompact,
+            detail:
+              running || queueOnly
+                ? t('session:queue.compactAfter')
+                : metrics?.context
+                  ? t('session:composer.contextUsed', { percent: metrics.context.percentage })
+                  : '/compact',
+            disabled: running || queueOnly ? inputDisabled : !canCompact,
             run: compact,
           },
         ]
@@ -288,7 +291,7 @@ export default function Composer({
         </>
       ),
       detail: command.description,
-      disabled: inputDisabled,
+      disabled: inputDisabled || !!queueOnly,
       run: () => send(`/${command.name}`),
       fill: `/${command.name} `,
     })),
@@ -569,31 +572,34 @@ export default function Composer({
               <button
                 type="submit"
                 className="icon-button send-button"
-                aria-label={t('session:composer.send')}
+                aria-label={t(queueOnly ? 'session:queue.queue' : 'session:composer.send')}
                 title={
                   tooLong
                     ? t('session:composer.tooLong', { limit: messageLimit })
-                    : running
-                      ? t(queueKey ? 'session:queue.sendHint' : 'session:queue.holdHint', {
-                          key: show(t, queueKey),
-                          first: t(enterQueues ? 'session:queue.queue' : 'session:queue.now'),
-                          second: t(enterQueues ? 'session:queue.now' : 'session:queue.queue'),
-                        })
-                      : t('session:composer.send')
+                    : queueOnly
+                      ? t('session:queue.queue')
+                      : running
+                        ? t(queueKey ? 'session:queue.sendHint' : 'session:queue.holdHint', {
+                            key: show(t, queueKey),
+                            first: t(enterQueues ? 'session:queue.queue' : 'session:queue.now'),
+                            second: t(enterQueues ? 'session:queue.now' : 'session:queue.queue'),
+                          })
+                        : t('session:composer.send')
                 }
                 disabled={!draft.trim() || tooLong || inputDisabled}
-                {...(running && {
-                  onPointerDown: (event) => event.button === 0 && press(),
-                  onPointerUp: release,
-                  onPointerLeave: release,
-                  onPointerCancel: release,
-                  onContextMenu: (event) => event.preventDefault(),
-                  onClick: (event) => {
-                    if (!held.current) return;
-                    held.current = false;
-                    event.preventDefault();
-                  },
-                })}
+                {...(running &&
+                  !queueOnly && {
+                    onPointerDown: (event) => event.button === 0 && press(),
+                    onPointerUp: release,
+                    onPointerLeave: release,
+                    onPointerCancel: release,
+                    onContextMenu: (event) => event.preventDefault(),
+                    onClick: (event) => {
+                      if (!held.current) return;
+                      held.current = false;
+                      event.preventDefault();
+                    },
+                  })}
               >
                 <ArrowUp />
                 {holding && (

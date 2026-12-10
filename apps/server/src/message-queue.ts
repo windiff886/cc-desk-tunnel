@@ -5,7 +5,8 @@ import { DomainError } from './errors.ts';
 import type { SessionStore } from './store.ts';
 
 type QueueCommand = Extract<Command, { type: `queue.${string}` }>;
-type Submit = (item: QueueItem) => void;
+type Submit = (item: QueueItem) => void | Promise<void>;
+type Availability = 'idle' | 'busy' | 'terminal';
 
 function add(queue: MessageQueue, item: QueueItem) {
   const items = [...queue.items, item];
@@ -35,6 +36,7 @@ function move(queue: MessageQueue, id: string, index: number) {
 export class MessageQueues {
   private store: SessionStore;
   private publish: (sessionId: string, queue: MessageQueue) => void;
+  private sending = new Map<string, string>();
   constructor(store: SessionStore, publish: (sessionId: string, queue: MessageQueue) => void) {
     this.store = store;
     this.publish = publish;
@@ -50,7 +52,9 @@ export class MessageQueues {
     item: QueueItem,
     submit: Submit,
     now = false,
+    tui = false,
   ) {
+    if (tui) return this.deliverToTerminal(sessionId, queue, item, submit);
     const remaining = queue.items.length ? remove(queue, item.id) : queue;
     if (remaining !== queue) this.save(sessionId, remaining);
     try {
@@ -61,28 +65,62 @@ export class MessageQueues {
       return error;
     }
   }
-  next(sessionId: string, submit: Submit) {
+  // Retain the item until the asynchronous handoff to the durable terminal ledger. On
+  // restart, the ledger owns any item for which that handoff had already begun.
+  private async deliverToTerminal(
+    sessionId: string,
+    queue: MessageQueue,
+    item: QueueItem,
+    submit: Submit,
+  ) {
+    this.sending.set(sessionId, item.id);
+    try {
+      if (!queue.items.length) this.save(sessionId, add(queue, item));
+      await submit(item);
+      this.save(sessionId, remove(this.store.queue(sessionId), item.id));
+    } catch (error) {
+      this.pause(sessionId);
+      if (!(error instanceof DomainError)) throw error;
+      return error;
+    } finally {
+      this.sending.delete(sessionId);
+    }
+  }
+  dispatching(sessionId: string) {
+    return this.sending.has(sessionId);
+  }
+  next(sessionId: string, submit: Submit, tui = false) {
     const queue = this.store.queue(sessionId);
     const item = queue.items[0];
-    if (queue.paused || !item) return;
-    return this.deliver(sessionId, queue, item, submit);
+    if (queue.paused || !item || this.dispatching(sessionId)) return;
+    return this.deliver(sessionId, queue, item, submit, false, tui);
   }
   pause(sessionId: string) {
     const queue = this.store.queue(sessionId);
     if (queue.items.length && !queue.paused) this.save(sessionId, { ...queue, paused: true });
   }
-  command(command: QueueCommand, available: 'idle' | 'busy' | 'terminal', submit: Submit) {
+  async command(command: QueueCommand, available: Availability, submit: Submit, tui = false) {
     const { sessionId } = command;
     const queue = this.store.queue(sessionId);
+    if (
+      'itemId' in command &&
+      command.type !== 'queue.add' &&
+      command.itemId === this.sending.get(sessionId)
+    )
+      throw new DomainError('queue_dispatching', phrase('service:queue.dispatching'));
     switch (command.type) {
       case 'queue.add': {
         const { itemId: id, scenario, text, compact } = command;
-        if (queue.items.some((item) => item.id === id) || this.store.userMessage(sessionId, id))
+        if (
+          queue.items.some((item) => item.id === id) ||
+          this.store.userMessage(sessionId, id) ||
+          this.store.terminalDelivery(sessionId, id)
+        )
           return;
         const item = { id, scenario, text, compact };
         if (available === 'idle' && !queue.paused && !queue.items.length) {
           // Even if delivery fails, the paused queue now owns the draft and acknowledges the add.
-          this.deliver(sessionId, queue, item, submit);
+          await this.deliver(sessionId, queue, item, submit, false, tui);
           return;
         }
         this.save(sessionId, add(queue, item));
@@ -100,7 +138,9 @@ export class MessageQueues {
         if (item.compact) throw new DomainError('queue_compact', phrase('service:queue.compact'));
         if (available === 'terminal')
           throw new DomainError('native_busy', phrase('service:session.inCcdt'));
-        const error = this.deliver(sessionId, queue, item, submit, true);
+        if (tui && available !== 'idle')
+          throw new DomainError('queue_tui_busy', phrase('service:queue.tuiBusy'));
+        const error = await this.deliver(sessionId, queue, item, submit, true, tui);
         if (error) throw error;
         return;
       }
@@ -109,7 +149,7 @@ export class MessageQueues {
         break;
     }
     if (available === 'idle') {
-      const error = this.next(sessionId, submit);
+      const error = await this.next(sessionId, submit, tui);
       if (error && command.type === 'queue.resume') throw error;
     }
   }

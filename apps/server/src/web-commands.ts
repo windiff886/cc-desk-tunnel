@@ -1,6 +1,6 @@
 import type { Command } from '@cc-desk-tunnel/protocol';
 
-// New protocol commands stay desktop-only until explicitly admitted here.
+// New commands, including runtime.set, stay unavailable to browsers unless admitted here.
 export const browserCommands = new Set<Command['type']>([
   'server.session.create',
   // Only into a project of a connected computer: a browser has no computer of its own.
@@ -26,7 +26,7 @@ export const browserCommands = new Set<Command['type']>([
   'run.task.background',
   'approval.reply',
   'approval.hold',
-  // A browser opens no terminal, but writes to one open elsewhere or takes up its session.
+  // A browser opens no terminal. In SDK mode it can write to one open elsewhere or take up its session.
   'terminal.close',
   'terminal.send',
   'usage.summary',

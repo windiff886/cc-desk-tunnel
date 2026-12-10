@@ -277,6 +277,7 @@
     "howTo": "这个 ccdt 是 {{version}}，服务端是 {{service}}：运行 ccdt upgrade 升级，或安装与服务端相同版本的 ccdt：{{page}}"
   },
   "next": {
+    "terminalUnknown": "无法确认终端投递或轮次结果；没有自动重发。请打开会话检查。",
     "plan": "Claude 写好了计划，等待批准：\n{{plan}}",
     "approval": "Claude 请求批准：{{tool}} {{input}}",
     "approvalSafety": "Claude 请求批准（Claude Code 安全检查）：{{tool}} {{input}}",

@@ -99,9 +99,14 @@ test('protocol validates UTF-8 text, IDs and bounded input', () => {
   assert.equal(commandSchema.safeParse({ ...command, text: 'a'.repeat(16001) }).success, false);
   assert.equal(commandSchema.safeParse({ ...command, sessionId: 'not-an-id' }).success, false);
   assert.equal(commandSchema.safeParse({ ...command, token: 'unexpected' }).success, false);
+  // Queue source is assigned by the service, never a flag on a user's message.
+  assert.equal(commandSchema.safeParse({ ...command, source: 'queue' }).success, false);
 });
 
 test('the protocol history ends with the current version', () => {
+  assert.equal(PROTOCOL_HISTORY['0.3.29'], 35);
+  assert.equal(PROTOCOL_HISTORY['0.3.30'], 36);
+  assert.equal(PROTOCOL_VERSION, 36);
   assert.equal(Object.values(PROTOCOL_HISTORY).at(-1), PROTOCOL_VERSION);
 });
 test('authentication version and event ordering are explicit', () => {
@@ -124,6 +129,20 @@ test('authentication version and event ordering are explicit', () => {
   };
   assert.equal(eventSchema.safeParse(event).success, true);
   assert.equal(eventSchema.safeParse({ ...event, sequence: 0 }).success, false);
+});
+
+test('terminal.open keeps legacy clients valid and lets a desktop forbid takeover', () => {
+  const request = {
+    type: 'terminal.open',
+    requestId: randomUUID(),
+    sessionId: randomUUID(),
+    cols: 80,
+    rows: 24,
+  };
+  assert.ok(commandSchema.safeParse(request).success);
+  assert.ok(commandSchema.safeParse({ ...request, takeover: false }).success);
+  assert.ok(commandSchema.safeParse({ ...request, takeover: true }).success);
+  assert.ok(!commandSchema.safeParse({ ...request, takeover: 'false' }).success);
 });
 
 test('terminal control frames are explicitly scoped and bounded without request caches', () => {
@@ -881,4 +900,74 @@ test('a path after its host is read as both', () => {
     'src/a.ts',
   ])
     assert.equal(hostPath(other), null, other);
+});
+
+test('global runtime commands, state and turn source are validated on the wire', () => {
+  const requestId = randomUUID();
+  const mode = { type: 'runtime.set', requestId, runtime: 'tui' };
+  assert.deepEqual(commandSchema.parse(mode), mode);
+  assert.equal(commandSchema.safeParse({ ...mode, runtime: 'other' }).success, false);
+  const state = { type: 'runtime.state', runtime: 'sdk' };
+  assert.deepEqual(serverMessageSchema.parse(state), state);
+  const send = {
+    type: 'message.send',
+    requestId,
+    sessionId: randomUUID(),
+    text: '继续',
+    source: 'acp',
+  };
+  assert.equal(commandSchema.parse(send).type, 'message.send');
+  assert.equal(commandSchema.safeParse({ ...send, source: 'other' }).success, false);
+});
+
+test('protocol 36 reports an unsubmitted draft independently of the managed terminal and its owner', () => {
+  const requestId = randomUUID();
+  const terminalId = randomUUID();
+  const sessionId = randomUUID();
+  const deliveryId = randomUUID();
+  const detach = { type: 'terminal.detach', terminalId, sessionId };
+  assert.deepEqual(terminalControlSchema.parse(detach), detach);
+  assert.equal(terminalControlSchema.safeParse({ ...detach, requestId }).success, false);
+  const opened = { type: 'terminal.opened', sessionId, terminalId, managed: true };
+  assert.deepEqual(serverMessageSchema.parse(opened), opened);
+  const read = { type: 'terminal.delivery.get', sessionId, requestId, deliveryId };
+  assert.deepEqual(commandSchema.parse(read), read);
+  const discard = { ...read, type: 'terminal.draft.discard', terminalId };
+  assert.deepEqual(commandSchema.parse(discard), discard);
+  const response = {
+    type: 'response',
+    requestId,
+    ok: true,
+    sessionId,
+    terminal: {
+      activity: 'waiting',
+      delivery: {
+        terminalId,
+        requestId: deliveryId,
+        stage: 'pending',
+        reason: 'readiness_timeout',
+      },
+    },
+  };
+  assert.deepEqual(serverMessageSchema.parse(response), response);
+  const status = {
+    type: 'session.event',
+    event: {
+      sessionId,
+      runId: terminalId,
+      sequence: 1,
+      createdAt: new Date().toISOString(),
+      payload: {
+        type: 'run.status',
+        status: 'running',
+        surface: 'terminal',
+        activity: 'waiting',
+        terminalWait: 'readiness_timeout',
+        terminalDraft: { requestId: deliveryId, preview: 'hello', manual: false },
+        connectionId: randomUUID(),
+        managedTerminal: true,
+      },
+    },
+  };
+  assert.deepEqual(serverMessageSchema.parse(status), status);
 });

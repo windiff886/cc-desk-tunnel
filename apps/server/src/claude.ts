@@ -149,6 +149,7 @@ export type ClaudeRun = {
   controls: {
     // `asked`: the user asked on the account page, which reads the quota anew.
     refresh?: (asked?: boolean) => Promise<void>;
+    retire?: () => void;
     stopTask?: (taskId: string) => Promise<void>;
     backgroundTask?: (toolId: string) => Promise<boolean>;
     // Puts the session computer's local MCP servers in place of those the run has, as the computer now offers
@@ -286,6 +287,7 @@ function unapproved(flagged: string | undefined, times?: number) {
 export async function runClaude(
   options: ClaudeOptions,
   run: ClaudeRun,
+  startQuery = query,
 ): Promise<'completed' | 'failed' | 'cancelled'> {
   if (process.platform === 'win32') throw new Error('Native adapter must run on Linux.');
   const mapper = new ClaudeStream(run.emit, run.permissionMode, run.effort);
@@ -298,6 +300,8 @@ export async function runClaude(
     });
     return 'failed';
   }
+  // Resume checks may have yielded to a runtime switch before this process was started.
+  if (run.input.retiring) return 'cancelled';
   const abortController = new AbortController();
   const stop = () => abortController.abort();
   run.signal.addEventListener('abort', stop, { once: true });
@@ -317,13 +321,14 @@ export async function runClaude(
   let settle: ReturnType<typeof setTimeout> | undefined;
   let exiting: ReturnType<typeof setTimeout> | undefined;
   let settled = false;
+  let idle = false;
   // The calls the service has the CLI ask about: removals on the user's computers (see removal-check.ts).
   const guarded = new Set<string>();
   const untimed = countdownOff({ ...process.env, ...options.environment });
   // query() starts the CLI before it returns: the one new child is it.
   const started = children();
   try {
-    session = query({
+    session = startQuery({
       prompt: run.input.stream(),
       options: {
         cwd,
@@ -380,8 +385,21 @@ export async function runClaude(
           ],
           UserPromptSubmit: [
             {
+              onFailure: 'block',
               hooks: [
                 async (input) => {
+                  // A CLI-queued prompt or autonomous wake-up can reach this hook before the host
+                  // reads the previous result. Refuse it at admission, not on the next init frame.
+                  if (run.input.retiring)
+                    return {
+                      decision: 'block',
+                      reason: 'The session runtime changed to Claude Code TUI.',
+                      hookSpecificOutput: {
+                        hookEventName: 'UserPromptSubmit',
+                        suppressOriginalPrompt: true,
+                      },
+                    };
+                  idle = false;
                   if (input.hook_event_name === 'UserPromptSubmit' && input.prompt_id)
                     promptIds.push(input.prompt_id);
                   return {};
@@ -508,15 +526,28 @@ export async function runClaude(
       if (!run.signal.aborted) run.emit(payload);
     };
     // Background Bash tasks and subagents live in the CLI process, and the completion of one starts a turn of
-    // its own. Closing the CLI with the turn that started them would kill them, so the run stays open until
-    // none is left.
+    // its own. In SDK mode the run stays open until none is left. A switch retires the process instead.
     let background = 0;
-    let idle = false;
     let told = false;
+    run.controls.retire = () => {
+      // No turn is in progress when the SDK is only waiting on background tasks. Don't wait
+      // for their completion to start another turn. The regular shutdown path has a result.
+      if (!idle) return;
+      settled = true;
+      run.input.close();
+      running.close();
+    };
     let turnStartedAt = Date.now();
     // What each background task last said of itself, and when it was passed on.
     const progress = new Map<string, { said: string; at: number }>();
     for await (const message of session) {
+      // After the last result, a retiring process is drained for shutdown notices only.
+      if (
+        settled &&
+        run.input.retiring &&
+        !(message.type === 'system' && message.subtype === 'session_writes_lost')
+      )
+        continue;
       if (message.type === 'rate_limit_event') quotas.observe(login, message);
       if (message.type === 'system' && message.subtype === 'init') {
         capabilities = message.capabilities ?? [];
@@ -613,8 +644,8 @@ export async function runClaude(
       }
       if (message.type === 'result') {
         const endedAt = Date.now();
-        await refresh;
         const done = run.input.endTurn(message, background > 0);
+        await refresh;
         const outputTotal = Object.values(message.modelUsage ?? {}).reduce(
           (sum, model) => sum + model.outputTokens,
           0,
@@ -637,7 +668,11 @@ export async function runClaude(
             outputTokens: turnOutput,
             promptIds,
           });
-          run.turnEnded({ ...question, endedAt, background: background > 0 });
+          run.turnEnded({
+            ...question,
+            endedAt,
+            background: background > 0 && !run.input.retiring,
+          });
         }
         turnStartedAt = endedAt;
         mapper.requests = 0;
@@ -656,7 +691,7 @@ export async function runClaude(
           if (expiry) run.emit({ type: 'native.notice', text: expiry });
         }
         if (run.signal.aborted) break;
-        if (done) {
+        if (done || run.input.retiring) {
           // The CLI ends once its input does, and says on the way out what it could not save (`session_writes_lost`),
           // so it is heard out for a few seconds rather than stopped. The run's outcome is known already: how the
           // process ends does not change it.
@@ -679,6 +714,7 @@ export async function runClaude(
     clearTimeout(settle);
     clearTimeout(exiting);
     run.controls.refresh = undefined;
+    run.controls.retire = undefined;
     run.controls.stopTask = undefined;
     run.controls.backgroundTask = undefined;
     run.controls.setMcpServers = undefined;

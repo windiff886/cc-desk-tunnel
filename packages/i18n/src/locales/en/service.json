@@ -31,6 +31,14 @@
   "capacity_one": "The service runs at most {{count}} run or terminal at a time (estimated from the server’s memory; set PROXY_MAX_RUNS to change it). Try again when other work has finished.",
   "capacity_other": "The server runs at most {{count}} runs or terminals at a time (estimated from the server’s memory; set PROXY_MAX_RUNS to change it). Try again when other work has finished.",
   "memory": "The server has only {{free}} MB of memory left, not enough for another Claude Code. Try again when other work has finished.",
+  "runtime": {
+    "desktopOnly": "Change the runtime from the desktop client.",
+    "unavailable": "Claude Code TUI requires a server with the native Claude adapter. It is unavailable in offline simulation.",
+    "saveFailed": "Could not save the runtime setting on the server.",
+    "switching": "This session switches after the current turn finishes. Send again after it ends.",
+    "browser": "The browser can’t send turns in Claude Code TUI mode. Continue in the desktop terminal.",
+    "acp": "ACP can’t send turns in Claude Code TUI mode. Continue in the desktop terminal."
+  },
   "simulation": {
     "noAccount": "The offline simulation has no native account.",
     "noAccountState": "The offline simulation has no native account state.",
@@ -62,6 +70,10 @@
     "savedTokenMalformed": "The saved setup token is malformed and cannot work. Sign out and set it up again."
   },
   "terminal": {
+    "outcomeUnknown": "The terminal did not confirm this message. The service did not resend it.",
+    "delivering": "The terminal is working on a turn or another delivery. Try again when it is free.",
+    "interactive": "Run this command directly in the terminal.",
+    "held": "Another client is showing this terminal.",
     "ended": "The terminal has ended.",
     "waiting": "The terminal is waiting for a choice; make it there first.",
     "unready": "The terminal is not at an empty prompt (a menu is open, or something is typed), so it was not sent.",
@@ -70,6 +82,8 @@
     "startFailed": "The terminal failed to start. Check the Linux PTY component and the CLI."
   },
   "queue": {
+    "tuiBusy": "Claude Code TUI cannot send a queued item into a running turn. It will wait in the queue.",
+    "dispatching": "This item is being delivered to Claude Code.",
     "full": "The queue is full. Remove some items first.",
     "gone": "This item was already sent or removed.",
     "compact": "Context compaction must wait for its turn."

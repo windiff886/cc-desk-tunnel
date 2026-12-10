@@ -397,8 +397,10 @@ export async function openProxyBridge(
           if (typeof message.id === 'string' && message.id) ownDeviceId = message.id;
           delete message.platform;
           delete message.forwardConsent;
+          delete message.desktop;
           if (process.platform !== 'win32') message.platform = process.platform;
           if (binaries.forwardConsent) message.forwardConsent = true;
+          if (binaries.desktop) message.desktop = true;
         }
         if (verified && remote.readyState === WebSocket.OPEN) remote.send(JSON.stringify(message));
         else queue.push(JSON.stringify(message));

@@ -30,6 +30,14 @@
   },
   "capacity_other": "服务端同时最多进行 {{count}} 个运行或终端（按服务器内存估算，可用 PROXY_MAX_RUNS 调整）。请等其他任务结束后再试。",
   "memory": "服务器可用内存只剩 {{free}} MB，不够再开一个 Claude Code。请等其他任务结束后再试。",
+  "runtime": {
+    "desktopOnly": "请在桌面客户端切换运行方式。",
+    "unavailable": "Claude Code TUI 需要服务端的原生 Claude 适配器，离线模拟不支持。",
+    "saveFailed": "无法在服务端保存运行方式。",
+    "switching": "此会话将在当前一轮结束后切换。请等本轮结束再发送。",
+    "browser": "浏览器不能在 Claude Code TUI 模式下发送消息。请在桌面终端继续。",
+    "acp": "ACP 不能在 Claude Code TUI 模式下发送消息。请在桌面终端继续。"
+  },
   "simulation": {
     "noAccount": "离线模拟没有原生账号。",
     "noAccountState": "离线模拟没有原生账号状态。",
@@ -59,6 +67,10 @@
     "savedTokenMalformed": "保存的 setup token 格式不对，无法使用。请退出登录后重新配置。"
   },
   "terminal": {
+    "outcomeUnknown": "终端未确认接收这条消息，服务端没有重发。",
+    "delivering": "终端正在执行一轮或处理另一条消息，请稍后再发。",
+    "interactive": "请在终端中手动运行该命令。",
+    "held": "另一客户端正在显示这个终端。",
     "ended": "终端已结束。",
     "waiting": "终端在等确认，先在终端里处理。",
     "unready": "终端没停在空的输入框（开着菜单，或已有输入），没有发出。",
@@ -67,6 +79,8 @@
     "startFailed": "终端启动失败，请检查 Linux PTY 组件与 CLI。"
   },
   "queue": {
+    "tuiBusy": "Claude Code TUI 运行中不能插入排队项，该项会继续等待。",
+    "dispatching": "正在将此项交给 Claude Code。",
     "full": "队列已满，请先删除一些条目。",
     "gone": "这条消息已经发出或已删除。",
     "compact": "压缩上下文只能排队执行。"

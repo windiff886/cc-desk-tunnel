@@ -9,6 +9,7 @@ export class NativeInput {
   private outstanding = new Map<string, { delivered: boolean; received: boolean }>();
   private wake?: () => void;
   private ended = false;
+  private retired = false;
   private accepting = true;
   private sessionId: string;
   private emit: (event: EventPayload) => void;
@@ -17,6 +18,15 @@ export class NativeInput {
     this.emit = emit;
   }
 
+  get retiring() {
+    return this.retired;
+  }
+  // Seal submissions and stop yielding prompts, but keep stdin open for the SDK's approvals
+  // until close() at the result. Already-written prompts are guarded by UserPromptSubmit.
+  retire() {
+    this.retired = true;
+    this.accepting = false;
+  }
   assertWritable() {
     if (!this.accepting) throw new DomainError('run_finishing', phrase('service:run.finishing'));
     if (this.outstanding.size >= 32)
@@ -31,7 +41,7 @@ export class NativeInput {
   }
   async *stream(): AsyncGenerator<SDKUserMessage> {
     while (!this.ended) {
-      const message = this.messages.shift();
+      const message = this.retired ? undefined : this.messages.shift();
       if (!message) {
         await new Promise<void>((resolve) => {
           this.wake = resolve;
@@ -71,6 +81,7 @@ export class NativeInput {
   // `waiting` says background tasks are still alive in the CLI; the turn their completion starts is yet to come.
   endTurn(result: Extract<SDKMessage, { type: 'result' }>, waiting = false) {
     // Seal synchronously before post-turn metrics, so new inputs cannot be lost in cleanup.
+    if (this.retired) return true;
     if (result.is_error || (!this.outstanding.size && !(result.queued_turn_count ?? 0))) {
       if (waiting && !result.is_error) return false;
       this.accepting = false;

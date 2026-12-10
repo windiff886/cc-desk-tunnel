@@ -173,3 +173,29 @@ test('a turn that leaves background tasks running keeps the input open for the t
   const idle = fixture().input;
   assert.equal(idle.endTurn(result([])), true);
 });
+
+test('retiring an SDK input drops its unsent queue, leaving already delivered input for the current result', async () => {
+  const { input, events } = fixture();
+  const stream = input.stream();
+  const [current, queued, unsent] = Array.from({ length: 3 }, () => randomUUID());
+  for (const id of [current, queued, unsent]) input.submit(id, id);
+  await stream.next();
+  await stream.next();
+  input.retire();
+  const pending = stream.next();
+  assert.throws(() => input.assertWritable(), { code: 'run_finishing' });
+
+  const completed = result([current], 1);
+  input.observe(completed);
+  assert.equal(
+    input.endTurn(completed, true),
+    true,
+    'neither the CLI queue nor background work keeps the old run',
+  );
+  input.close();
+  assert.equal((await pending).done, true);
+  assert.deepEqual(events.slice(-2), [
+    { type: 'message.delivery', messageId: queued, status: 'unconfirmed' },
+    { type: 'message.delivery', messageId: unsent, status: 'not_sent' },
+  ]);
+});

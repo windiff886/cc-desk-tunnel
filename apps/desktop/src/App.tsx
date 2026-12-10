@@ -70,13 +70,13 @@ import { deviceName, isHere, thisDevice } from './device.ts';
 import { clientInstallers, updatePolicy } from './client-update-policy.ts';
 import { useClientUpgrade } from './client-upgrade.ts';
 import QueuePanel from './QueuePanel.tsx';
-import { queueHold } from './queue.ts';
+import { queueHold, tuiTurnBusy } from './queue.ts';
 import { useDrafts } from './drafts.ts';
 import { useDrawerSwipe } from './useDrawerSwipe.ts';
 import { useWebNavigation } from './useWebNavigation.ts';
 import type { Place } from './useWebNavigation.ts';
 import SchedulePanel from './SchedulePanel.tsx';
-import { outcomeText, taskMessage, typeIntoTerminal, useSchedules } from './schedules.ts';
+import { outcomeText, taskMessage, sendScheduledPrompt, useSchedules } from './schedules.ts';
 import type { Scenario } from './Composer.tsx';
 import Conversation from './Conversation.tsx';
 import { BgTasksSidePanel } from './BgTasksPane.tsx';
@@ -127,6 +127,7 @@ import type { FilesWhere } from './links.ts';
 // The notes of every version so far are read only when asked for, and stay out of what the window starts with.
 const ReleaseNotes = lazy(() => import('./ReleaseNotes.tsx'));
 const HelpCenter = lazy(() => import('./HelpCenter.tsx'));
+const NativeTerminal = lazy(() => import('./NativeTerminal.tsx'));
 
 // The newest event of a kind is the session's current native state.
 function latest<T extends EventPayload['type']>(events: SessionEvent[], type: T) {
@@ -306,6 +307,10 @@ export function App({
   }, []);
   // Opening a session in ccdt found it not installed (`{}`), or of another release (`installed`).
   const [ccdtNeeded, setCcdtNeeded] = useState<{ installed?: string } | null>(null);
+  const [terminalDock, setTerminalDock] = useState<HTMLDivElement | null>(null);
+  const [terminalPanels, setTerminalPanels] = useState<
+    Record<string, { expanded: boolean; request: { terminalId?: string; focus: boolean } }>
+  >({});
   const [menu, setMenu] = useState<OpenMenu | null>(null);
   // For each session, the sessions of other connections that the note about them was closed on.
   const [besideClosed, setBesideClosed] = useState<Record<string, string[]>>({});
@@ -318,6 +323,7 @@ export function App({
 
   const nativeMode = state.adapter === 'claude-code';
   const connected = state.status === 'connected';
+  const embeddedTerminal = nativeMode && !browser && !!window.desktop;
   const selfSigned = !!browser && (state.browser?.selfSigned ?? browser.selfSigned);
   const othersBusy = useShared('busy');
   const selected = state.sessions.find((session) => session.id === state.selectedId);
@@ -641,11 +647,28 @@ export function App({
   // A native run accepts follow-up messages from wherever it can be worked on. A terminal of ccdt holding the session
   // takes them as typed at it, except while it waits on a choice there, which they would answer.
   const terminalRun = selected?.activeRun?.surface === 'terminal' ? selected.activeRun : undefined;
+  const tuiBusy = tuiTurnBusy(state.runtime, selected?.activeRun ?? null);
+  const queueOnly = embeddedTerminal && tuiBusy && (!away || remote);
+  const terminalShown = place.page === 'chat' ? selected?.id : undefined;
+  const waitingTerminal = terminalRun?.activity === 'waiting' ? terminalRun.id : undefined;
+  const terminalWait = terminalRun?.terminalWait;
+  useEffect(() => {
+    if (!embeddedTerminal || !terminalShown || !waitingTerminal) return;
+    setTerminalPanels((panels) => ({
+      ...panels,
+      [terminalShown]: {
+        request: { terminalId: waitingTerminal, focus: false },
+        expanded: true,
+      },
+    }));
+  }, [embeddedTerminal, terminalShown, waitingTerminal, terminalWait]);
   const inputDisabled =
     !connected ||
     busy ||
     !!history?.loading ||
-    (terminalRun ? terminalRun.activity === 'waiting' : !!selected?.activeRun && !ownsRun) ||
+    (terminalRun
+      ? terminalRun.activity === 'waiting' && !queueOnly
+      : !!selected?.activeRun && !ownsRun) ||
     refreshing;
   // A terminal at rest is compacted as it would be by typing /compact there; another session, when no run holds it.
   const compactable = terminalRun
@@ -1348,15 +1371,12 @@ export function App({
         const { sessionId } = task.target;
         session = sessions.find((item) => item.id === sessionId);
         if (!session) throw new Error(t('session:schedule.targetGone'));
-        const run = session.activeRun;
-        if (run?.surface === 'terminal')
-          return typeIntoTerminal(
-            (command) => client.request(command),
-            sessionId,
-            run,
-            taskMessage(t, task, due),
-          );
-        if (run) return false;
+        if (
+          session.activeRun &&
+          session.activeRun.surface !== 'terminal' &&
+          client.state.runtime === 'sdk'
+        )
+          return false;
       } else {
         const created = await client.request({
           type: 'session.create',
@@ -1369,8 +1389,9 @@ export function App({
         if (selectedId) client.select(selectedId);
       }
       if (
-        (task.model && task.model !== session.model) ||
-        (task.effort && task.effort !== session.effort)
+        !session.activeRun &&
+        ((task.model && task.model !== session.model) ||
+          (task.effort && task.effort !== session.effort))
       )
         await client.request({
           type: 'session.configure',
@@ -1379,13 +1400,11 @@ export function App({
           model: task.model ?? session.model,
           effort: task.effort ?? session.effort,
         });
-      await client.request({
-        type: 'message.send',
-        sessionId: session.id,
-        text: taskMessage(t, task, due),
-        scenario: 'chat',
-      });
-      return true;
+      return sendScheduledPrompt(
+        (command) => client.request(command),
+        session.id,
+        taskMessage(t, task, due),
+      );
     },
     (task, outcome) =>
       notifications.push({
@@ -1437,13 +1456,20 @@ export function App({
       return setError(t('session:queue.noSimulatedNow'));
     setSlashOpen(false);
     await act(async () => {
-      await client.request(
-        queued
-          ? { type: 'queue.add', itemId: crypto.randomUUID(), sessionId, text, scenario }
-          : terminalRun
-            ? { type: 'terminal.send', sessionId, terminalId: terminalRun.id, text }
-            : { type: 'message.send', sessionId, text, scenario },
-      );
+      if (queued) {
+        await client.request({
+          type: 'queue.add',
+          itemId: crypto.randomUUID(),
+          sessionId,
+          text,
+          scenario,
+        });
+        setDraft(sessionId, '');
+        return;
+      }
+      const response = await client.request({ type: 'message.send', sessionId, text, scenario });
+      if (response.terminal?.delivery?.stage === 'unknown')
+        throw new Error(t('session:terminal.panel.outcome_unknown'));
       setDraft(sessionId, '');
     });
   }
@@ -1458,19 +1484,19 @@ export function App({
   }
   async function compact() {
     // While a chat run goes, compaction waits in the queue for it to end.
-    const queued = !!selected?.activeRun && !terminalRun;
+    const queued = queueOnly || (!!selected?.activeRun && !terminalRun);
     if (!selected || (queued ? inputDisabled : !compactable)) return;
     const sessionId = selected.id;
     setSlashOpen(false);
-    setDraft(sessionId, '');
     await act(async () => {
-      await client.request(
+      const response = await client.request(
         queued
           ? { type: 'queue.add', sessionId, itemId: crypto.randomUUID(), compact: true, scenario }
-          : terminalRun
-            ? { type: 'terminal.send', sessionId, terminalId: terminalRun.id, text: '/compact' }
-            : { type: 'session.compact', sessionId },
+          : { type: 'session.compact', sessionId },
       );
+      if (response.terminal?.delivery?.stage === 'unknown')
+        throw new Error(t('session:terminal.panel.outcome_unknown'));
+      if (!queued) setDraft(sessionId, '');
     });
   }
   async function configure(values: {
@@ -1598,6 +1624,26 @@ export function App({
         : []),
       ...(nativeMode && host.terminalClient
         ? [
+            ...(embeddedTerminal
+              ? [
+                  {
+                    label: t('session:terminal.panel.openHere'),
+                    icon: <SquareTerminal />,
+                    disabled:
+                      !idle || (!!session.activeRun && session.activeRun.surface !== 'terminal'),
+                    run: () => {
+                      show(session.id);
+                      setTerminalPanels((panels) => ({
+                        ...panels,
+                        [session.id]: {
+                          request: { terminalId: session.activeRun?.id, focus: true },
+                          expanded: true,
+                        },
+                      }));
+                    },
+                  },
+                ]
+              : []),
             {
               label: t('session:action.ccdt'),
               icon: <SquareTerminal />,
@@ -2065,7 +2111,12 @@ export function App({
   // dialog, is left alone.
   const keys = useRef<(event: KeyboardEvent) => void>(() => {});
   keys.current = (event) => {
-    if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
+    if (
+      event.defaultPrevented ||
+      (event.target as Element | null)?.closest?.('.terminal-host') ||
+      document.querySelector('dialog[open]')
+    )
+      return;
     if (event.key === 'Escape' && narrow() && sideOpen) {
       changeSide(false);
       return;
@@ -2149,8 +2200,9 @@ export function App({
     <QueuePanel
       key={selected.id}
       queue={queue}
-      hold={queueHold(queue, selected)}
+      hold={queueHold(queue, selected, state.runtime)}
       resume={resume}
+      sendNowBlocked={tuiBusy ? t('session:queue.tuiBusy') : undefined}
       disabled={!connected || busy || !!history?.loading || (away && !remote)}
       request={async (command, withdrawn) => {
         // As a message sent now from the message box is.
@@ -2451,6 +2503,13 @@ export function App({
               events={events}
               history={history}
               connected={connected}
+              terminalHere={
+                embeddedTerminal &&
+                !!selected &&
+                !!terminalPanels[selected.id] &&
+                !!state.connectionId &&
+                terminalRun?.connectionId === state.connectionId
+              }
               native={nativeMode}
               ownsRun={ownsRun}
               clock={clock}
@@ -2648,6 +2707,7 @@ export function App({
                 </p>
               </div>
             )}
+            {embeddedTerminal && <div ref={setTerminalDock} className="terminal-dock" />}
             {nativeMode && selected && !selected.activeRun && (!away || remote) && (
               <IdleReminder
                 events={events}
@@ -2703,6 +2763,7 @@ export function App({
                 tasks={tasks}
                 queueKey={prefs.shortcuts.enabled ? keyFor(prefs, 'queueSend') : ''}
                 enterQueues={prefs.enterQueues}
+                queueOnly={queueOnly}
                 enqueue={() => void send(draft, true)}
                 queuePanel={queuePanel}
                 send={(text) => {
@@ -2952,6 +3013,35 @@ export function App({
         />
       )}
       {state.forwardRequest && <ForwardRequestDialog client={client} url={form.url} />}
+      {embeddedTerminal && (
+        <Suspense fallback={null}>
+          {state.sessions.map((session) => {
+            const panel = terminalPanels[session.id];
+            if (!panel) return null;
+            return (
+              <NativeTerminal
+                key={session.id}
+                client={client}
+                sessionId={session.id}
+                request={panel.request}
+                run={session.activeRun}
+                dock={terminalShown === session.id ? terminalDock : null}
+                expanded={panel.expanded}
+                connected={connected}
+                toggle={() =>
+                  setTerminalPanels((panels) => ({
+                    ...panels,
+                    [session.id]: {
+                      ...panels[session.id]!,
+                      expanded: !panels[session.id]?.expanded,
+                    },
+                  }))
+                }
+              />
+            );
+          })}
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -474,6 +474,7 @@ export type Resources = {
       howTo: '这个 ccdt 是 {{version}}，服务端是 {{service}}：运行 ccdt upgrade 升级，或安装与服务端相同版本的 ccdt：{{page}}';
     };
     next: {
+      terminalUnknown: '无法确认终端投递或轮次结果；没有自动重发。请打开会话检查。';
       plan: 'Claude 写好了计划，等待批准：\n{{plan}}';
       approval: 'Claude 请求批准：{{tool}} {{input}}';
       approvalSafety: 'Claude 请求批准（Claude Code 安全检查）：{{tool}} {{input}}';
@@ -3018,6 +3019,7 @@ export type Resources = {
     dayBox: '周{{day}}';
     message: '[定时任务「{{name}}」· 计划时间 {{time}}]';
     outcome: {
+      awaitingTerminal: '终端需要你处理提示，消息仍待发。';
       sent: '已发送';
       missed: '错过了 {{time}} 的一次';
       failed: '发送失败';
@@ -3121,6 +3123,14 @@ export type Resources = {
     };
     capacity_other: '服务端同时最多进行 {{count}} 个运行或终端（按服务器内存估算，可用 PROXY_MAX_RUNS 调整）。请等其他任务结束后再试。';
     memory: '服务器可用内存只剩 {{free}} MB，不够再开一个 Claude Code。请等其他任务结束后再试。';
+    runtime: {
+      desktopOnly: '请在桌面客户端切换运行方式。';
+      unavailable: 'Claude Code TUI 需要服务端的原生 Claude 适配器，离线模拟不支持。';
+      saveFailed: '无法在服务端保存运行方式。';
+      switching: '此会话将在当前一轮结束后切换。请等本轮结束再发送。';
+      browser: '浏览器不能在 Claude Code TUI 模式下发送消息。请在桌面终端继续。';
+      acp: 'ACP 不能在 Claude Code TUI 模式下发送消息。请在桌面终端继续。';
+    };
     simulation: {
       noAccount: '离线模拟没有原生账号。';
       noAccountState: '离线模拟没有原生账号状态。';
@@ -3150,6 +3160,10 @@ export type Resources = {
       savedTokenMalformed: '保存的 setup token 格式不对，无法使用。请退出登录后重新配置。';
     };
     terminal: {
+      outcomeUnknown: '终端未确认接收这条消息，服务端没有重发。';
+      delivering: '终端正在执行一轮或处理另一条消息，请稍后再发。';
+      interactive: '请在终端中手动运行该命令。';
+      held: '另一客户端正在显示这个终端。';
       ended: '终端已结束。';
       waiting: '终端在等确认，先在终端里处理。';
       unready: '终端没停在空的输入框（开着菜单，或已有输入），没有发出。';
@@ -3158,6 +3172,8 @@ export type Resources = {
       startFailed: '终端启动失败，请检查 Linux PTY 组件与 CLI。';
     };
     queue: {
+      tuiBusy: 'Claude Code TUI 运行中不能插入排队项，该项会继续等待。';
+      dispatching: '正在将此项交给 Claude Code。';
       full: '队列已满，请先删除一些条目。';
       gone: '这条消息已经发出或已删除。';
       compact: '压缩上下文只能排队执行。';
@@ -3362,6 +3378,38 @@ export type Resources = {
       continueClose: '“{{holder}}”上的终端将关闭。';
       continueCloseAnywhere: '终端将关闭。';
       continueCut: '当前这一轮会中断。';
+      panel: {
+        detached: '已分离';
+        discardDraft: '丢弃待发消息';
+        manualDraft: '未按回车。终端里可能留有输入，请检查后手动发送或清除。';
+        pendingDraft: '处理终端中的提示后，待发消息会在空白输入框出现时投递。';
+        discardFailed: '未能丢弃待发消息。';
+        permission: '等待授权';
+        question: '等待回答';
+        elicitation: '等待填写或确认';
+        readiness_timeout: '等待终端就绪超时';
+        unknown_screen: '请检查终端画面';
+        pending_draft: '有一条待发消息';
+        terminal_unready: '输入框变化，未按回车';
+        runtime_switching: '待发消息不会在切换后自动投递。丢弃后可完成切换。';
+        outcome_unknown: '投递结果未知，未重发';
+        openHere: '在此窗口打开终端';
+        title: 'Claude Code 终端';
+        opening: '正在打开…';
+        idle: '空闲';
+        reconnecting: '正在重连…';
+        held: '终端开在另一客户端';
+        heldBy: '终端开在另一客户端：{{holder}}';
+        stalled: '此窗口未能及时接收输出，已断开';
+        ended: '终端已结束';
+        exited: '终端已结束（退出码 {{code}}）';
+        error: '未连接';
+        takeover: '接管终端';
+        retry: '打开终端';
+        expand: '展开终端';
+        collapse: '收起终端';
+        close: '关闭终端';
+      };
     };
     run: {
       quiet: '仍在运行 · 已 {{n}} 分钟没有新输出';
@@ -3619,6 +3667,7 @@ export type Resources = {
       progress: '任务 {{done}}/{{count}}';
     };
     queue: {
+      tuiBusy: 'Claude Code TUI 忙时不能立即发送，该项会继续排队。';
       label: '排队消息';
       itemOptions: '条目操作';
       withdraw: '撤回修改';
@@ -5041,6 +5090,7 @@ export type Messages = {
   'cli:mismatch.later': Record<string, never>;
   'cli:mismatch.again': Record<string, never>;
   'cli:mismatch.howTo': { version: Value; service: Value; page: Value };
+  'cli:next.terminalUnknown': Record<string, never>;
   'cli:next.plan': { plan: Value };
   'cli:next.approval': { tool: Value; input: Value };
   'cli:next.approvalSafety': { tool: Value; input: Value };
@@ -6717,6 +6767,7 @@ export type Messages = {
   'schedules:weekday.7': Record<string, never>;
   'schedules:dayBox': { day: Value };
   'schedules:message': { name: Value; time: Value };
+  'schedules:outcome.awaitingTerminal': Record<string, never>;
   'schedules:outcome.sent': Record<string, never>;
   'schedules:outcome.missed': { time: Value };
   'schedules:outcome.failed': Record<string, never>;
@@ -6797,6 +6848,12 @@ export type Messages = {
   'service:device.otherNotReady': { name: Value };
   'service:capacity': { count: number };
   'service:memory': { free: Value };
+  'service:runtime.desktopOnly': Record<string, never>;
+  'service:runtime.unavailable': Record<string, never>;
+  'service:runtime.saveFailed': Record<string, never>;
+  'service:runtime.switching': Record<string, never>;
+  'service:runtime.browser': Record<string, never>;
+  'service:runtime.acp': Record<string, never>;
   'service:simulation.noAccount': Record<string, never>;
   'service:simulation.noAccountState': Record<string, never>;
   'service:simulation.noTerminal': Record<string, never>;
@@ -6821,12 +6878,18 @@ export type Messages = {
   'service:account.codeNotToken': Record<string, never>;
   'service:account.tokenInvalid': Record<string, never>;
   'service:account.savedTokenMalformed': Record<string, never>;
+  'service:terminal.outcomeUnknown': Record<string, never>;
+  'service:terminal.delivering': Record<string, never>;
+  'service:terminal.interactive': Record<string, never>;
+  'service:terminal.held': Record<string, never>;
   'service:terminal.ended': Record<string, never>;
   'service:terminal.waiting': Record<string, never>;
   'service:terminal.unready': Record<string, never>;
   'service:terminal.endedOrNotOwner': Record<string, never>;
   'service:terminal.busy': Record<string, never>;
   'service:terminal.startFailed': Record<string, never>;
+  'service:queue.tuiBusy': Record<string, never>;
+  'service:queue.dispatching': Record<string, never>;
   'service:queue.full': Record<string, never>;
   'service:queue.gone': Record<string, never>;
   'service:queue.compact': Record<string, never>;
@@ -6987,6 +7050,36 @@ export type Messages = {
   'session:terminal.continueClose': { holder: Value };
   'session:terminal.continueCloseAnywhere': Record<string, never>;
   'session:terminal.continueCut': Record<string, never>;
+  'session:terminal.panel.detached': Record<string, never>;
+  'session:terminal.panel.discardDraft': Record<string, never>;
+  'session:terminal.panel.manualDraft': Record<string, never>;
+  'session:terminal.panel.pendingDraft': Record<string, never>;
+  'session:terminal.panel.discardFailed': Record<string, never>;
+  'session:terminal.panel.permission': Record<string, never>;
+  'session:terminal.panel.question': Record<string, never>;
+  'session:terminal.panel.elicitation': Record<string, never>;
+  'session:terminal.panel.readiness_timeout': Record<string, never>;
+  'session:terminal.panel.unknown_screen': Record<string, never>;
+  'session:terminal.panel.pending_draft': Record<string, never>;
+  'session:terminal.panel.terminal_unready': Record<string, never>;
+  'session:terminal.panel.runtime_switching': Record<string, never>;
+  'session:terminal.panel.outcome_unknown': Record<string, never>;
+  'session:terminal.panel.openHere': Record<string, never>;
+  'session:terminal.panel.title': Record<string, never>;
+  'session:terminal.panel.opening': Record<string, never>;
+  'session:terminal.panel.idle': Record<string, never>;
+  'session:terminal.panel.reconnecting': Record<string, never>;
+  'session:terminal.panel.held': Record<string, never>;
+  'session:terminal.panel.heldBy': { holder: Value };
+  'session:terminal.panel.stalled': Record<string, never>;
+  'session:terminal.panel.ended': Record<string, never>;
+  'session:terminal.panel.exited': { code: Value };
+  'session:terminal.panel.error': Record<string, never>;
+  'session:terminal.panel.takeover': Record<string, never>;
+  'session:terminal.panel.retry': Record<string, never>;
+  'session:terminal.panel.expand': Record<string, never>;
+  'session:terminal.panel.collapse': Record<string, never>;
+  'session:terminal.panel.close': Record<string, never>;
   'session:run.quiet': { n: Value };
   'session:run.running': Record<string, never>;
   'session:run.toolCall': { n: Value; tool: Value };
@@ -7176,6 +7269,7 @@ export type Messages = {
   'session:textMenu': Record<string, never>;
   'session:tasks.label': Record<string, never>;
   'session:tasks.progress': { done: Value; count: Value };
+  'session:queue.tuiBusy': Record<string, never>;
   'session:queue.label': Record<string, never>;
   'session:queue.itemOptions': Record<string, never>;
   'session:queue.withdraw': Record<string, never>;

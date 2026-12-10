@@ -1,6 +1,6 @@
 import { spawn as spawnPty } from 'node-pty';
 import type { IPty } from 'node-pty';
-import type { Session, TerminalActivity } from '@cc-desk-tunnel/protocol';
+import type { Session, TerminalActivity, TerminalWait } from '@cc-desk-tunnel/protocol';
 import type { ClaudeOptions } from './claude.ts';
 import { cliDefaults, sshPath } from './claude.ts';
 import { sessionPrompt } from './session-prompt.ts';
@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 import { expendable } from './memory.ts';
 import headless from '@xterm/headless';
 import serialize from '@xterm/addon-serialize';
+import { pasteText } from './terminal-paste.ts';
 
 // node-pty takes a plain string map, while a process environment may hold undefined entries.
 export function definedEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
@@ -110,18 +111,20 @@ const KEYBOARD = /\x1b\[>(\d+)u|\x1b\[<\d*u|\x1b\[>4;(\d+)m/g;
 // program's status, and once answered reports each change of what it is doing. The service answers for the terminal
 // and reads the reports; the question does not reach the client's terminal, the reports do, for one that shows them.
 const PROGRAM_STATUS = /\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
-const STATUS_ASKED = /\x1b\]7501;\?(?:\x07|\x1b\\)/g;
 const STATUS_SHOWN = '\x1b]7501;?\x1b\\';
 // What a report says the CLI is doing: working on a turn, waiting for the user to allow a tool or answer a question,
 // or neither (done, stopped, failed, or out of its sign-in). A dialog of its own says nothing of the turn. Only the
 // conversation's own report counts; one with an id is a subagent's or a task's.
-export function programStatus(report: string): TerminalActivity | undefined {
-  const fields = new Map(
+export function statusFields(report: string) {
+  return new Map(
     report.split(':').map((field) => {
       const at = field.indexOf('=');
       return at < 0 ? [field, ''] : [field.slice(0, at), field.slice(at + 1)];
     }),
   );
+}
+export function programStatus(report: string): TerminalActivity | undefined {
+  const fields = statusFields(report);
   if (fields.get('app') !== 'claude-code' || fields.has('id')) return undefined;
   switch (fields.get('state')) {
     case 'working':
@@ -143,6 +146,35 @@ export function programStatus(report: string): TerminalActivity | undefined {
 // that attaches gets the current screen first, then the live output; one that stops acknowledging for 30 s is
 // detached and the CLI goes on. Without a screen the terminal ends then. The screen model, the snapshot and the modes
 // it restores follow jiangan-code/cc-desk-tunnel.
+export type ProgramReport = { state: string; reason?: TerminalWait };
+
+// Classic 2.1.321/2.1.341 keep the mode at the left below the input rule. Typing can hide
+// the shortcut/agent hints or replace the effort hint with an editor hint. Classify the
+// whole row instead of comparing its text or just its prefix: completions can replace
+// the row or add rows, and even a single dimmed option could consume Enter.
+function promptFooter(lines: { raw: string; wrapped: boolean }[]) {
+  const row = lines.findIndex(({ raw }) => !!raw);
+  if (row < 0 || row > 1 || lines.slice(row + 1).some(({ raw }) => !!raw)) return;
+  const line = lines[row]!;
+  if (line.wrapped || !/^ {2}\S/.test(line.raw)) return;
+  const [status = '', right, extra] = line.raw.slice(2).split(/ {2,}/);
+  const [leading = '', ...hints] = status.split(' · ');
+  const mode = leading.replace(/ \((?:shift\+tab|meta\+m) to cycle\)$/, '');
+  if (
+    !/^(?:⏸ (?:manual|plan) mode|⏵⏵ (?:accept edits|auto mode|bypass permissions|don't ask)) on$/.test(
+      mode,
+    ) ||
+    hints.some((hint) => hint !== '? for shortcuts' && hint !== '← for agents') ||
+    extra !== undefined ||
+    (right !== undefined &&
+      !/^(?:[○◐●◉◈] (?:low|medium|high|xhigh|max) · \/effort|ctrl\+g to edit in (?:VS Code|Cursor|IDE|Vim|Neovim|Nano|Emacs|Notepad|Sublime Text|Atom)|ctrl\+y to paste deleted text)$/.test(
+        right,
+      ))
+  )
+    return;
+  return { row, mode };
+}
+
 export class NativeTerminal {
   process: TerminalProcess;
   outstanding = 0;
@@ -171,6 +203,19 @@ export class NativeTerminal {
   private status?: (activity: TerminalActivity) => void;
   private statusTail = '';
   private reported?: TerminalActivity;
+  report?: ProgramReport;
+  private backgroundTasks = new Set<string>();
+  get background() {
+    return this.backgroundTasks.size > 0;
+  }
+  private onReport?: (report?: ProgramReport) => void;
+  private revision = 0;
+  private readyRevision = -1;
+  private delivering = false;
+  private interruptedDelivery = false;
+  private humanAt = 0;
+  private headlessEnded: Promise<void>;
+  private endHeadless!: () => void;
   constructor(
     file: string,
     args: string[],
@@ -183,12 +228,17 @@ export class NativeTerminal {
       screen?: { detached: () => void };
       // Told what the CLI reports it is doing, as it changes (see `programStatus`).
       status?: (activity: TerminalActivity) => void;
+      report?: (report?: ProgramReport) => void;
+      attached?: boolean;
     },
     data: (text: string, bytes: number) => void,
     exit: (code: number | null) => void | Promise<void>,
     spawn: TerminalSpawner = spawnPty,
   ) {
-    const { screen, status, ...spawnOptions } = options;
+    const { screen, status, report, attached = true, ...spawnOptions } = options;
+    this.attached = attached;
+    this.onReport = report;
+    this.headlessEnded = new Promise((resolve) => (this.endHeadless = resolve));
     this.status = status;
     this.cols = options.cols;
     this.rows = options.rows;
@@ -207,12 +257,17 @@ export class NativeTerminal {
       this.serializer = new serialize.SerializeAddon();
       this.screen.loadAddon(this.serializer);
       this.screen.onTitleChange((title) => (this.title = title));
+      // There is no viewer to answer device-attributes and cursor-position queries during startup.
+      this.screen.onData((reply) => {
+        if (!this.attached && !this.pending) this.write(reply);
+      });
     }
     this.process = spawn(file, args, { ...spawnOptions, name: 'xterm-256color' });
     expendable(this.process.pid);
     this.process.onData((data) => {
       if (this.exited || this.closing) return;
-      const text = this.status ? this.programStatus(data) : data;
+      this.revision++;
+      const text = this.status || this.onReport ? this.programStatus(data) : data;
       if (this.screen) {
         this.screen.write(text);
         for (const [, kitty, otherKeys] of text.matchAll(KEYBOARD)) {
@@ -226,6 +281,7 @@ export class NativeTerminal {
     this.process.onExit(({ exitCode }) => {
       this.flush();
       this.exited = true;
+      this.endHeadless();
       if (process.platform === 'linux') {
         try {
           process.kill(-this.process.pid, 'SIGKILL');
@@ -244,22 +300,56 @@ export class NativeTerminal {
   // Answers the CLI's question of OSC 7501 and reads its reports, a report cut at a chunk's end with the next chunk.
   private programStatus(text: string) {
     const scanned = this.statusTail + text;
+    const parts: string[] = [];
     let end = 0;
     for (const match of scanned.matchAll(PROGRAM_STATUS)) {
+      parts.push(scanned.slice(end, match.index));
       end = match.index + match[0].length;
       if (match[1] === '?') {
         this.process.write(STATUS_SHOWN);
         continue;
       }
+      parts.push(match[0]);
+      const fields = statusFields(match[1]);
+      if (fields.get('app') !== 'claude-code') continue;
+      const state = fields.get('state');
+      if (!state) continue;
+      const id = fields.get('id');
+      if (id !== undefined) {
+        if (['done', 'error', 'clear'].includes(state)) this.backgroundTasks.delete(id);
+        else this.backgroundTasks.add(id);
+        this.onReport?.();
+        continue;
+      }
+      const kind = fields.get('kind');
+      const reason =
+        state !== 'blocked'
+          ? undefined
+          : kind === 'permission' || kind === 'question' || kind === 'elicitation'
+            ? kind
+            : 'unknown_screen';
+      const prior = this.report;
+      this.report = { state, reason };
+      if (prior?.state !== state || prior.reason !== reason) this.onReport?.(this.report);
       const activity = programStatus(match[1]);
       if (activity && activity !== this.reported) {
         this.reported = activity;
-        this.status!(activity);
+        this.status?.(activity);
       }
     }
-    const open = scanned.lastIndexOf('\x1b]7501;');
-    this.statusTail = open >= end ? scanned.slice(open, open + 4096) : '';
-    return text.replace(STATUS_ASKED, '');
+    const rest = scanned.slice(end);
+    const prefix = '\x1b]7501;';
+    const open = rest.lastIndexOf(prefix);
+    this.statusTail =
+      open !== -1 &&
+      rest.length - open <= 4096 &&
+      !/[\x07]|\x1b\\/.test(rest.slice(open + prefix.length))
+        ? rest.slice(open)
+        : (Array.from({ length: prefix.length - 1 }, (_, i) =>
+            prefix.slice(0, prefix.length - 1 - i),
+          ).find((part) => rest.endsWith(part)) ?? '');
+    parts.push(rest.slice(0, rest.length - this.statusTail.length));
+    return parts.join('');
   }
   private gather(text: string) {
     this.gathered += text;
@@ -298,6 +388,7 @@ export class NativeTerminal {
   // The CLI runs on unwatched: its output only updates the screen model.
   detach() {
     this.attached = false;
+    this.pending = undefined;
     clearTimeout(this.gatherTimer);
     this.gatherTimer = undefined;
     this.gathered = '';
@@ -314,9 +405,14 @@ export class NativeTerminal {
     if (!screen || this.exited || this.closing) return;
     this.detach();
     this.resize(cols, rows);
-    this.pending = [];
+    const pending: string[] = (this.pending = []);
     // Everything written before this point is in the screen when the callback runs.
-    await new Promise<void>((resolve) => screen.write('', resolve));
+    await Promise.race([
+      new Promise<void>((resolve) => screen.write('', resolve)),
+      this.headlessEnded,
+    ]);
+    // A new owner or a disconnect may have replaced this capture while it waited for the screen.
+    if (this.pending !== pending || this.exited || this.closing) return;
     const core = (
       screen as unknown as {
         _core?: {
@@ -334,54 +430,182 @@ export class NativeTerminal {
       (core?.coreService?.isCursorHidden ? '\x1b[?25l' : '') +
       // A window that showed something else meanwhile, such as that it was reconnecting, is named again.
       (this.title === undefined ? '' : `\x1b]0;${this.title}\x07`);
-    const later = this.pending;
     this.pending = undefined;
-    if (this.exited || this.closing) return;
     this.attached = true;
-    this.send(snapshot + later.join(''));
+    this.send(snapshot + pending.join(''));
   }
   write(text: string) {
     if (!this.exited && !this.closing) this.process.write(text);
   }
-  // Text entered as a person at the terminal would, then Enter: a line as typed, several lines, tabs or a long text as a
-  // terminal pastes them, which is how the CLI takes in pasted text. Control characters are left out, lest one end the
-  // pasting or act as a key. Enter follows a moment later, once the CLI took the text in.
-  async submit(text: string) {
-    const clean = text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
-    this.write(/[\n\t]/.test(clean) || clean.length > 200 ? `\x1b[200~${clean}\x1b[201~` : clean);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    this.write('\r');
+  // Hold human input outside the transaction. Do not replay a keystroke into a screen the user did not see.
+  input(text: string) {
+    if (this.delivering) {
+      if (!/^\x1b\[[IO]$/.test(text)) {
+        this.humanAt = Date.now();
+        this.interruptedDelivery = true;
+      }
+      return false;
+    }
+    if (!this.live) return false;
+    if (!/^\x1b\[[IO]$/.test(text)) this.humanAt = Date.now();
+    this.revision++;
+    this.write(text);
+    return true;
   }
-  // Whether the CLI shows its prompt, empty, so that what is entered goes to it, as CLI 2.1.321 draws it: the input
+
+  get live() {
+    return !this.closing && !this.exited;
+  }
+
+  get idleReported() {
+    return this.report?.state === 'idle' || this.report?.state === 'done';
+  }
+
+  // The caller also checks hook and session state. The screen's output and OSC must agree, and no
+  // unparsed output, human input or resize may have arrived since the final observation.
+  async ready() {
+    if (!this.live || this.paused || !this.idleReported || Date.now() - this.humanAt < 150)
+      return false;
+    const revision = this.revision;
+    const prompt = await this.prompt();
+    if (
+      !prompt?.empty ||
+      !prompt.cursorAtEnd ||
+      !this.live ||
+      this.paused ||
+      revision !== this.revision ||
+      !this.idleReported
+    )
+      return false;
+    this.readyRevision = revision;
+    return true;
+  }
+
+  get stillReady() {
+    return this.live && !this.paused && this.idleReported && this.readyRevision === this.revision;
+  }
+
+  async deliver(
+    text: string,
+    gate: () => boolean,
+    wrote: () => void = () => {},
+  ): Promise<'unready' | 'pasted' | 'written'> {
+    if (this.delivering) return 'unready';
+    this.delivering = true;
+    this.interruptedDelivery = false;
+    try {
+      if (!(await this.ready()) || !this.stillReady || this.interruptedDelivery || !gate())
+        return 'unready';
+      const before = this.readPrompt();
+      const clean = pasteText(text);
+      if (!before || !clean.trim()) return 'unready';
+      // Even a single letter is pasted, never typed as a menu shortcut. A CLI without
+      // bracketed-paste support must be operated by the human.
+      if (!this.screen?.modes.bracketedPasteMode) return 'unready';
+      // Record the irreversible boundary before the first write. Even a failed write may have
+      // partly reached the CLI. The caller never retries after this point.
+      wrote();
+      this.write(`\x1b[200~${clean}\x1b[201~`);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const revision = this.revision;
+      const after = await this.prompt();
+      if (
+        !this.live ||
+        this.paused ||
+        revision !== this.revision ||
+        !this.idleReported ||
+        !this.screen?.modes.bracketedPasteMode ||
+        this.interruptedDelivery ||
+        !gate() ||
+        !after?.cursorAtEnd ||
+        after.text !== clean ||
+        after.footer.row !== before.footer.row ||
+        after.footer.mode !== before.footer.mode
+      )
+        return 'pasted';
+      this.write('\r');
+      return 'written';
+    } finally {
+      this.delivering = false;
+    }
+  }
+
+  // Whether the classic CLI shows its prompt, empty, so that what is entered goes to it: the input
   // between two rules across the screen, its first line begun with ❯ and nothing typed, a dimmed hint aside. A menu,
   // a picker, a search, the transcript or the shell's ! take the prompt's place, and what is entered goes to them:
   // the model picker sets the model on Enter. The CLI does not report these. Without a screen model it is not known.
   async atPrompt(): Promise<boolean | undefined> {
+    return (await this.prompt())?.empty ?? (this.screen && this.live ? false : undefined);
+  }
+
+  private async prompt() {
     const screen = this.screen;
-    if (!screen || this.exited || this.closing) return undefined;
-    await new Promise<void>((resolve) => screen.write('', resolve));
+    if (!screen || !this.live) return undefined;
+    await Promise.race([
+      new Promise<void>((resolve) => screen.write('', resolve)),
+      this.headlessEnded,
+    ]);
+    if (!this.live) return undefined;
+    return this.readPrompt();
+  }
+
+  private readPrompt() {
+    const screen = this.screen;
+    if (!screen || !this.live) return undefined;
     const buffer = screen.buffer.active;
+    if (buffer.type !== 'normal') return undefined;
     const cell = buffer.getNullCell();
-    const lines: string[] = [];
+    const lines: { text: string; raw: string; wrapped: boolean; end: number }[] = [];
     for (let y = buffer.viewportY; y < buffer.viewportY + screen.rows; y++) {
       const line = buffer.getLine(y);
       let text = '';
+      let end = 0;
       for (let x = 0; line && x < screen.cols; x++) {
         const at = line.getCell(x, cell);
-        if (at && !at.isDim()) text += at.getChars() || ' ';
+        if (at && at.getWidth() !== 0) {
+          const chars = at.isDim() ? ' ' : at.getChars() || ' ';
+          text += chars;
+          if (chars.trim()) end = x + at.getWidth();
+        }
       }
-      lines.push(text.trimEnd());
+      lines.push({
+        text: text.trimEnd(),
+        raw: line?.translateToString(true).trimEnd() ?? '',
+        wrapped: !!line?.isWrapped,
+        end,
+      });
     }
-    const rules = lines.flatMap((line, at) =>
-      line.length >= screen.cols / 2 && /^─+$/.test(line) ? [at] : [],
+    const rules = lines.flatMap(({ text }, at) =>
+      text.length >= screen.cols / 2 && /^─+$/.test(text) ? [at] : [],
     );
     const [top, bottom] = rules.slice(-2);
-    if (top === undefined || bottom === undefined || bottom - top < 2) return false;
-    const [first = '', ...more] = lines.slice(top + 1, bottom);
-    return /^❯(\s|$)/.test(first) && !first.slice(1).trim() && more.every((line) => !line.trim());
+    if (top === undefined || bottom === undefined || bottom - top < 2) return undefined;
+    const [first, ...more] = lines.slice(top + 1, bottom);
+    if (!first || !/^❯([ \u00a0]|$)/.test(first.text)) return undefined;
+    const footer = promptFooter(lines.slice(bottom + 1));
+    if (!footer) return undefined;
+    let text = first.text.slice(2);
+    for (const line of more) {
+      if (line.wrapped) text += line.text;
+      else {
+        // Explicit newlines in the classic input align under its text, not under ❯.
+        // Strip exactly that two-cell gutter, preserving any indentation in the paste.
+        if (line.text && !/^[ \u00a0]{2}/.test(line.text)) return undefined;
+        text += '\n' + line.text.slice(2);
+      }
+    }
+    return {
+      text,
+      empty: !text.trim(),
+      cursorAtEnd:
+        buffer.baseY + buffer.cursorY - buffer.viewportY === bottom - 1 &&
+        (text ? buffer.cursorX === lines[bottom - 1]?.end : buffer.cursorX === 2),
+      footer,
+    };
   }
   resize(cols: number, rows: number) {
     if (!this.exited && !this.closing && (this.cols !== cols || this.rows !== rows)) {
+      this.revision++;
       this.cols = cols;
       this.rows = rows;
       this.process.resize(cols, rows);
@@ -403,6 +627,7 @@ export class NativeTerminal {
     if (this.exited || this.closing) return this.closed;
     this.flush();
     this.closing = true;
+    this.endHeadless();
     clearTimeout(this.ackTimer);
     if (this.paused) this.process.resume();
     // forkpty starts a separate process group; clean descendants as well as the foreground CLI.

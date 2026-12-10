@@ -16,6 +16,7 @@ import {
   taskMessage,
 } from '../src/schedules.ts';
 import { decideNotice } from '../src/notifications.ts';
+import { TerminalRelay } from '../src/terminalRelay.ts';
 
 function fixture(t) {
   const Original = globalThis.WebSocket;
@@ -50,16 +51,19 @@ function fixture(t) {
     updatedAt: now,
     activeRun: null,
   }));
-  socket.message({
-    type: 'ready',
-    protocolVersion: PROTOCOL_VERSION,
-    serverDeviceId: '00000000-0000-4000-8000-000000000001',
-    version: '0.0.1',
-    connectionId: randomUUID(),
-    adapter: 'simulation',
-    projects: [],
-    sessions,
-  });
+  function ready(target, connectionId = randomUUID()) {
+    target.message({
+      type: 'ready',
+      protocolVersion: PROTOCOL_VERSION,
+      serverDeviceId: '00000000-0000-4000-8000-000000000001',
+      version: '0.0.1',
+      connectionId,
+      adapter: 'simulation',
+      projects: [],
+      sessions,
+    });
+  }
+  ready(socket);
   t.after(() => {
     client.disconnect();
     globalThis.WebSocket = Original;
@@ -84,7 +88,14 @@ function fixture(t) {
       sessionId: session.id,
     });
   }
-  return { client, socket, sessions, snapshot };
+  function reconnect() {
+    Socket.current.close();
+    client.retryNow();
+    const next = Socket.current;
+    ready(next);
+    return next;
+  }
+  return { client, socket, sessions, snapshot, reconnect };
 }
 function event(sessionId, sequence, text = 'text') {
   return {
@@ -95,6 +106,175 @@ function event(sessionId, sequence, text = 'text') {
     payload: { type: 'text.delta', messageId: randomUUID(), text },
   };
 }
+
+function terminalFixture(t) {
+  const { client, socket, sessions, reconnect } = fixture(t);
+  const sessionId = sessions[0].id;
+  const terminalId = randomUUID();
+  const screen = [],
+    links = [];
+  const size = { cols: 80, rows: 24 };
+  const relay = new TerminalRelay(client, sessionId, {
+    size: () => ({ ...size }),
+    write: (data, done) => screen.push({ data, done }),
+    changed: (link) => links.push(link),
+  });
+  t.after(() => relay.dispose());
+  const frame = { sessionId, terminalId };
+  async function open({ takeover = false, target = socket, id = terminalId, managed } = {}) {
+    const opening = relay.open(id, takeover);
+    const request = target.sent.at(-1);
+    assert.equal(request.type, 'terminal.open');
+    assert.equal(request.takeover, takeover);
+    target.message({ type: 'terminal.opened', ...frame, ...(managed ? { managed } : {}) });
+    target.message({ type: 'response', ok: true, requestId: request.requestId });
+    await opening;
+  }
+  return { client, socket, screen, links, size, relay, frame, open, reconnect };
+}
+
+test('terminal frames bypass conversation state and ACK UTF-8 bytes only after writes, batched by time or size', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { client, socket, screen, links, relay, frame, open } = terminalFixture(t);
+  await open();
+  const data = { type: 'terminal.data', ...frame, data: '中文🙂', bytes: 10 };
+  socket.message({ ...data, sessionId: randomUUID() });
+  socket.message({ ...data, terminalId: randomUUID() });
+  socket.message(data);
+  socket.message(data);
+  assert.deepEqual(
+    screen.map((write) => write.data),
+    ['\x1bc', data.data, data.data],
+  );
+  // No visible panel is required to consume and confirm the stream.
+  t.mock.timers.tick(20);
+  assert.equal(socket.sent.filter(({ type }) => type === 'terminal.ack').length, 0);
+  screen[1].done();
+  screen[2].done();
+  t.mock.timers.tick(20);
+  assert.deepEqual(socket.sent.at(-1), { type: 'terminal.ack', ...frame, bytes: 20 });
+  socket.message({ ...data, data: '中'.repeat(6000), bytes: 18000 });
+  screen.at(-1).done();
+  assert.deepEqual(socket.sent.at(-1), { type: 'terminal.ack', ...frame, bytes: 18000 });
+  assert.deepEqual(client.state.events, {});
+  assert.deepEqual(client.state.live, {});
+  assert.equal(links.at(-1).kind, 'attached');
+  relay.dispose();
+  socket.message(data);
+  assert.equal(screen.length, 4);
+  assert.ok(!socket.sent.some(({ type }) => type === 'terminal.close'));
+});
+
+test('collapsing a managed terminal detaches without closing and reopening attaches by ID', async (t) => {
+  const { socket, relay, frame, links, open } = terminalFixture(t);
+  await open({ managed: true });
+  relay.detach();
+  assert.equal(links.at(-1).kind, 'detached');
+  assert.deepEqual(socket.sent.at(-1), { type: 'terminal.detach', ...frame });
+  relay.input('not attached');
+  assert.equal(socket.sent.at(-1).type, 'terminal.detach');
+  await open({ managed: true });
+  assert.equal(socket.sent.at(-1).terminalId, frame.terminalId);
+  assert.ok(!socket.sent.some(({ type }) => type === 'terminal.close'));
+});
+
+test('terminal reconnects to the same PTY without a takeover and ignores stale write callbacks', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { socket, screen, links, frame, open, reconnect } = terminalFixture(t);
+  await open();
+  socket.message({ type: 'terminal.data', ...frame, data: 'before', bytes: 6 });
+  socket.message({ type: 'terminal.data', ...frame, data: 'again', bytes: 5 });
+  screen[1].done(); // This batch and the next write's callback are both from the old socket.
+  const next = reconnect();
+  const request = next.sent.at(-1);
+  assert.deepEqual(
+    { ...request, requestId: undefined },
+    { type: 'terminal.open', ...frame, cols: 80, rows: 24, takeover: false, requestId: undefined },
+  );
+  next.message({ type: 'terminal.opened', ...frame });
+  next.message({ type: 'terminal.data', ...frame, data: 'snapshot', bytes: 8 });
+  next.message({ type: 'response', ok: true, requestId: request.requestId });
+  screen[2].done();
+  screen.at(-1).done();
+  t.mock.timers.tick(20);
+  assert.deepEqual(next.sent.at(-1), { type: 'terminal.ack', ...frame, bytes: 8 });
+  assert.equal(links.at(-1).kind, 'attached');
+});
+
+test('a refused reconnect or a takeover stays on standby until the user asks to take the terminal', async (t) => {
+  const { socket, links, frame, relay, open, reconnect } = terminalFixture(t);
+  await open();
+  const next = reconnect();
+  const request = next.sent.at(-1);
+  assert.equal(request.takeover, false);
+  next.message({
+    type: 'response',
+    requestId: request.requestId,
+    ok: false,
+    code: 'terminal_held',
+    message: 'Held elsewhere',
+  });
+  await new Promise(setImmediate);
+  assert.equal(links.at(-1).kind, 'held');
+  const before = next.sent.length;
+  relay.input('\x03');
+  assert.equal(next.sent.length, before);
+  await open({ takeover: true, target: next });
+  next.message({ type: 'terminal.detached', ...frame, reason: 'taken', by: { name: 'ccdt' } });
+  assert.deepEqual(links.at(-1), { kind: 'held', by: 'ccdt' });
+  assert.equal(next.sent.filter(({ type }) => type === 'terminal.open').length, 2);
+  assert.ok(![...socket.sent, ...next.sent].some(({ type }) => type === 'terminal.close'));
+});
+
+test('a stalled terminal stays detached and a missing PTY is never replaced on reconnect', async (t) => {
+  const { socket, links, frame, open, reconnect } = terminalFixture(t);
+  await open();
+  socket.message({ type: 'terminal.detached', ...frame, reason: 'stalled' });
+  assert.equal(links.at(-1).kind, 'stalled');
+  const next = reconnect();
+  assert.ok(!next.sent.some(({ type }) => type === 'terminal.open'));
+  await open({ target: next });
+  const third = reconnect();
+  const request = third.sent.at(-1);
+  assert.equal(request.terminalId, frame.terminalId);
+  third.message({
+    type: 'response',
+    requestId: request.requestId,
+    ok: false,
+    code: 'terminal_inactive',
+    message: 'Terminal ended',
+  });
+  await new Promise(setImmediate);
+  assert.equal(links.at(-1).kind, 'ended');
+  assert.equal(third.sent.filter(({ type }) => type === 'terminal.open').length, 1);
+});
+
+test('terminal forwards keys and a long paste, deduplicates resize, and closes only on request', async (t) => {
+  const { socket, links, size, relay, frame, open } = terminalFixture(t);
+  await open();
+  const paste = 'x'.repeat(4095) + '🙂\n粘贴';
+  relay.input('\x1b\x03\x1b[A\t\r');
+  relay.input(paste);
+  assert.deepEqual(
+    socket.sent.filter(({ type }) => type === 'terminal.input').map(({ data }) => data),
+    ['\x1b\x03\x1b[A\t\r', 'x'.repeat(4095), '🙂\n粘贴'],
+  );
+  size.rows = 31;
+  relay.resize();
+  relay.resize();
+  assert.deepEqual(
+    socket.sent.filter(({ type }) => type === 'terminal.resize'),
+    [{ type: 'terminal.resize', ...frame, cols: 80, rows: 31 }],
+  );
+  const close = relay.close();
+  const request = socket.sent.at(-1);
+  assert.equal(request.type, 'terminal.close');
+  socket.message({ type: 'terminal.closed', ...frame, exitCode: 0 });
+  socket.message({ type: 'response', ok: true, requestId: request.requestId });
+  await close;
+  assert.equal(links.at(-1).kind, 'ended');
+  assert.equal(links.at(-1).exitCode, 0);
+});
 
 test('history parts preserve the snapshot boundary while live output continues and renew only their own wait', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -931,4 +1111,24 @@ test('ProxyClient exposes devices[].bg, fetches bg.log as read-only data, and de
     ),
     'drop',
   );
+});
+
+test('the desktop keeps the runtime from ready and broadcasts and displays the server refusal', async (t) => {
+  const { client, socket } = fixture(t);
+  assert.equal(client.state.runtime, 'sdk');
+  socket.message({ type: 'runtime.state', runtime: 'tui' });
+  assert.equal(client.state.runtime, 'tui');
+  const sessionId = client.state.sessions[0].id;
+  const sent = client.request({ type: 'message.send', sessionId, text: '继续', scenario: 'chat' });
+  socket.message({
+    type: 'response',
+    requestId: socket.sent.at(-1).requestId,
+    ok: false,
+    code: 'terminal_busy',
+    phrase: { key: 'service:terminal.delivering' },
+    message: 'The terminal is busy.',
+  });
+  await assert.rejects(sent, { code: 'terminal_busy', message: /终端|terminal/ });
+  socket.message({ type: 'runtime.state', runtime: 'sdk' });
+  assert.equal(client.state.runtime, 'sdk');
 });

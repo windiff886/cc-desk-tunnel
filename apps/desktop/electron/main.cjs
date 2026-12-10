@@ -739,6 +739,7 @@ handle('proxy:connect', async (event, config) => {
       bg: { getManager: ensureBgManager },
       // This window asks the user about the forwards Claude requests.
       forwardConsent: true,
+      desktop: true,
       carrying: (on) => {
         if (!id) return;
         try {

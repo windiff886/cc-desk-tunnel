@@ -30,6 +30,7 @@ import type {
   Session,
   SessionEvent,
   SessionSnapshot,
+  TerminalDelivery,
 } from '@cc-desk-tunnel/protocol';
 
 type StoredSession = SessionSnapshot & { createRequestId: string };
@@ -125,6 +126,12 @@ export class SessionStore {
         PRIMARY KEY (session_id, sequence)
       );
       CREATE INDEX IF NOT EXISTS events_run ON events(session_id, run_id, sequence);
+      CREATE TABLE IF NOT EXISTS terminal_deliveries (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        command TEXT NOT NULL, receipt TEXT NOT NULL,
+        PRIMARY KEY (session_id, request_id)
+      );
       CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS native_roots (
@@ -149,7 +156,22 @@ export class SessionStore {
       this.restoreUpdatedAt();
       this.mergeFragments();
       this.seedProjects();
+      // A restarted service cannot know what a departed PTY received. Never turn its request into a new send.
+      this.database.exec(`UPDATE terminal_deliveries
+        SET receipt = json_set(receipt, '$.stage', 'unknown', '$.reason', 'outcome_unknown')
+        WHERE json_extract(receipt, '$.stage') IN ('pending', 'written', 'accepted')`);
       for (const session of this.list()) {
+        if (session.queued) {
+          const queue = this.queue(session.id);
+          // If the process died during dispatch, a receipt owns the item from the moment
+          // it was persisted. The remaining items stay paused, including any not yet handed off.
+          const items = queue.items.filter((item) => {
+            const delivery = this.terminalDelivery(session.id, item.id);
+            return !delivery || JSON.parse(delivery.command).source !== 'queue';
+          });
+          if (items.length !== queue.items.length)
+            this.saveQueue(session.id, { items, paused: items.length > 0 });
+        }
         if (!session.activeRun) continue;
         const { id: runId, connectionId } = session.activeRun;
         const events = this.runEvents(session.id, runId);
@@ -502,7 +524,7 @@ export class SessionStore {
       .get(sessionId, sequence);
     return !!row && String(row.at) === createdAt;
   }
-  private lastSequence(sessionId: string) {
+  lastSequence(sessionId: string) {
     return Number(
       this.database
         .prepare('SELECT COALESCE(MAX(sequence), 0) AS value FROM events WHERE session_id = ?')
@@ -831,6 +853,9 @@ export class SessionStore {
             ...(payload.surface ? { surface: payload.surface } : {}),
             ...(payload.waiting ? { waiting: payload.waiting } : {}),
             ...(payload.activity ? { activity: payload.activity } : {}),
+            ...(payload.terminalWait ? { terminalWait: payload.terminalWait } : {}),
+            ...(payload.terminalDraft ? { terminalDraft: payload.terminalDraft } : {}),
+            ...(payload.managedTerminal ? { managedTerminal: true } : {}),
             ...(payload.holder ? { holder: payload.holder } : {}),
           };
     this.database.exec('BEGIN');
@@ -846,6 +871,24 @@ export class SessionStore {
       throw error;
     }
     return event;
+  }
+
+  terminalDelivery(sessionId: string, requestId: string) {
+    const row = this.database
+      .prepare(
+        'SELECT command, receipt FROM terminal_deliveries WHERE session_id = ? AND request_id = ?',
+      )
+      .get(sessionId, requestId) as { command: string; receipt: string } | undefined;
+    return row && { command: row.command, receipt: JSON.parse(row.receipt) as TerminalDelivery };
+  }
+
+  saveTerminalDelivery(sessionId: string, command: string, receipt: TerminalDelivery) {
+    this.database
+      .prepare(
+        `INSERT INTO terminal_deliveries VALUES (?, ?, ?, ?)
+      ON CONFLICT(session_id, request_id) DO UPDATE SET receipt = excluded.receipt`,
+      )
+      .run(sessionId, receipt.requestId, command, JSON.stringify(receipt));
   }
 
   delete(sessionId: string): void {
