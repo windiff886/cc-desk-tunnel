@@ -41,10 +41,9 @@ export async function readRemote(service) {
   return { compaction, cli, web, here };
 }
 
-// Every setting with its current value. `waits` and `language` are ccdt's own: the waits in seconds, a missing one
-// taking the default, and the language it writes in, none for the system's. A language is named in itself, as the
-// desktop client's settings name it.
-export function entries({ waits = {}, language, compaction, cli, web, here } = {}) {
+// Every setting with its current value. ccdt's own settings come first, with an unset value taking the default.
+// A language is named in itself, as the desktop client's settings name it.
+export function entries({ waits = {}, language, localInput, compaction, cli, web, here } = {}) {
   const rows = [
     {
       name: 'ccdt.language',
@@ -66,6 +65,15 @@ export function entries({ waits = {}, language, compaction, cli, web, here } = {
       value: waits[step] ?? null,
       fallback: connectionWaits[step],
     })),
+    {
+      name: 'ccdt.localInput',
+      group: t('cli:settings.here'),
+      title: t('cli:settings.localInput.title'),
+      detail: t('cli:settings.localInput.detail'),
+      kind: 'toggle',
+      value: localInput ?? null,
+      unset: t('cli:settings.localInput.default'),
+    },
   ];
   // On Windows: Git Bash is listed whether or not this computer has it, and saved once it does.
   if (here && (here.platform ?? 'win32') === 'win32') {
@@ -253,9 +261,9 @@ export async function save(entry, value, { config, service }) {
     entry.name.slice(entry.name.indexOf('.') + 1),
   ];
   if (scope === 'ccdt') {
-    config.language = value ?? undefined;
+    config[key] = value ?? undefined;
     config.save();
-    useLanguage(config.language);
+    if (key === 'language') useLanguage(config.language);
     return;
   }
   if (scope === 'connection') {
