@@ -43,6 +43,7 @@
   "dayBox": "周{{day}}",
   "message": "[定时任务「{{name}}」· 计划时间 {{time}}]",
   "outcome": {
+    "awaitingTerminal": "终端需要你处理提示，消息仍待发。",
     "sent": "已发送",
     "missed": "错过了 {{time}} 的一次",
     "failed": "发送失败",

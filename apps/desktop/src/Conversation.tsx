@@ -883,6 +883,7 @@ export default function Conversation({
   events,
   history,
   connected,
+  terminalHere,
   native,
   ownsRun,
   clock,
@@ -911,6 +912,7 @@ export default function Conversation({
   events: SessionEvent[];
   history: HistoryState | undefined;
   connected: boolean;
+  terminalHere?: boolean;
   native: boolean;
   ownsRun: boolean;
   busy: boolean;
@@ -1557,7 +1559,7 @@ export default function Conversation({
               </div>
             )}
             {/* A terminal holds the session: what it does is recorded here as each of its turns ends. */}
-            {session.activeRun?.surface === 'terminal' && (
+            {session.activeRun?.surface === 'terminal' && !terminalHere && (
               <div className="run-indicator terminal-held" role="status">
                 <span
                   className={`running-dot${session.activeRun.activity === 'working' && connected ? ' breathing' : ''}`}
@@ -1626,7 +1628,7 @@ export default function Conversation({
         <Menu label={t('session:textMenu')} {...contextMenu} onClose={() => setContextMenu(null)} />
       )}
       {linkCard && !contextMenu && <LinkCardView card={linkCard} />}
-      {continuing && session?.activeRun?.surface === 'terminal' && (
+      {continuing && !terminalHere && session?.activeRun?.surface === 'terminal' && (
         <ContinueDialog
           holder={session.activeRun.holder}
           working={session.activeRun.activity !== 'idle'}

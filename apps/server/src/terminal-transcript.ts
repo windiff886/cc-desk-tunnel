@@ -18,6 +18,7 @@ import type {
   IdleCompaction,
   NativeMetrics,
   TerminalActivity,
+  TerminalWait,
 } from '@cc-desk-tunnel/protocol';
 import { phrase } from '@cc-desk-tunnel/i18n';
 import { ClaudeStream, printed } from './claude-stream.ts';
@@ -34,6 +35,8 @@ type Entry = SessionMessage & {
   is_meta?: boolean;
   timestamp?: string;
   origin?: { kind?: string };
+  // Synthesized from a queue record, not a committed CLI user message.
+  queued?: boolean;
   compact?: { trigger?: unknown; preTokens?: unknown };
   // A note the CLI wrote in the terminal (see `localNote`).
   subtype?: unknown;
@@ -61,7 +64,7 @@ export class TerminalTranscript {
   private stream: ClaudeStream;
   private answer: unknown;
   private at: string | undefined;
-  private emit: (event: EventPayload) => void;
+  private emit: (event: EventPayload, queued?: boolean) => void;
   // A command of the CLI's own, until what comes next says whether it printed something (a local command) or asked
   // the model (a prompt of its own, a question as any other).
   private command: string | undefined;
@@ -78,8 +81,8 @@ export class TerminalTranscript {
   // Compactions read, and how many of them were asked about (see `compactedSince`).
   private compactions = 0;
   private told = 0;
-  constructor(record: (event: EventPayload, at?: string) => void) {
-    this.emit = (event) => record(event, this.at);
+  constructor(record: (event: EventPayload, at?: string, queued?: boolean) => void) {
+    this.emit = (event, queued) => record(event, this.at, queued);
     this.stream = new ClaudeStream(this.emit);
   }
   accept(messages: SessionMessage[], known: ReadonlySet<string>) {
@@ -154,7 +157,7 @@ export class TerminalTranscript {
       if (typeof content === 'string') {
         const command = tag(content, 'command-name');
         if (!command) {
-          this.question(content);
+          this.question(content, entry.queued);
           continue;
         }
         const text = [command, tag(content, 'command-args')?.trim()].filter(Boolean).join(' ');
@@ -172,7 +175,7 @@ export class TerminalTranscript {
         .map((block) => block.text as string)
         .filter((part) => !part.startsWith('<system-reminder>'))
         .join('\n');
-      if (text) this.question(text);
+      if (text) this.question(text, entry.queued);
       if ((content as Block[]).some((block) => block?.type === 'tool_result'))
         this.stream.accept({ type: 'user', message });
     }
@@ -199,15 +202,18 @@ export class TerminalTranscript {
     this.written = undefined;
     return written;
   }
-  private question(text: string) {
+  private question(text: string, queued?: boolean) {
     this.command = undefined;
     this.askedCompact = text.split(' ')[0] === '/compact';
-    this.emit({
-      type: 'message.user',
-      messageId: randomUUID(),
-      text: unpasted(text),
-      scenario: 'chat',
-    });
+    this.emit(
+      {
+        type: 'message.user',
+        messageId: randomUUID(),
+        text: unpasted(text),
+        scenario: 'chat',
+      },
+      queued,
+    );
   }
 }
 
@@ -261,11 +267,11 @@ export class TerminalFollow {
   // The model that answered last, for a session that does not say yet which native session it continues.
   private model: string | undefined;
   private readonly sessionId: string;
-  private readonly record: (event: EventPayload, at?: string) => void;
+  private readonly record: (event: EventPayload, at?: string, queued?: boolean) => void;
   private readonly readWhole: () => Promise<SessionMessage[]>;
   constructor(
     sessionId: string,
-    record: (event: EventPayload, at?: string) => void,
+    record: (event: EventPayload, at?: string, queued?: boolean) => void,
     readWhole: () => Promise<SessionMessage[]>,
   ) {
     this.sessionId = sessionId;
@@ -279,8 +285,8 @@ export class TerminalFollow {
     this.last = messages.at(-1)?.uuid;
     this.model = answeredBy(messages);
   }
-  follow(path: string) {
-    this.reader = RecordReader.atEnd(path);
+  follow(path: string, fromStart = false) {
+    this.reader = fromStart ? new RecordReader(path) : RecordReader.atEnd(path);
   }
   // Whether a prompt read, or one the CLI said it took up (`submitted`), has no answer in the record yet.
   get answering() {
@@ -387,6 +393,7 @@ export class RecordReader {
   awaiting = false;
   diverged = false;
   ended: string | undefined;
+  completedTasks = new Set<string>();
   model: string | undefined;
   // The last entry of the conversation read, unknown until one is.
   private tip: string | undefined;
@@ -432,6 +439,22 @@ export class RecordReader {
         this.boundaries.set(String(raw.uuid), raw.compactMetadata as Entry['compact']);
       this.join(raw);
       const queued = queuedPrompt(raw);
+      // Only CLI-origin task notifications count, not the same tags in a human/model message.
+      const taskNote =
+        queued?.origin?.kind === 'task-notification'
+          ? queued.message
+          : (raw.origin as { kind?: unknown } | undefined)?.kind === 'task-notification' &&
+              !raw.isSidechain
+            ? raw.message
+            : undefined;
+      const taskContent = (taskNote as { content?: unknown } | undefined)?.content;
+      if (
+        typeof taskContent === 'string' &&
+        ['completed', 'failed', 'stopped', 'cancelled'].includes(tag(taskContent, 'status') ?? '')
+      ) {
+        const taskId = tag(taskContent, 'task-id');
+        if (taskId) this.completedTasks.add(taskId);
+      }
       if (queued && !handed.has(queued.uuid)) {
         handed.add(queued.uuid);
         messages.push(queued);
@@ -594,6 +617,7 @@ function queuedPrompt(raw: Record<string, unknown> | null) {
   const kind = (origin as { kind?: unknown } | null | undefined)?.kind;
   return {
     type: 'user',
+    queued: true,
     uuid,
     session_id: String(raw.sessionId ?? ''),
     message: { role: 'user', content: prompt },
@@ -605,7 +629,7 @@ function queuedPrompt(raw: Record<string, unknown> | null) {
       : commandMode === 'task-notification'
         ? { origin: { kind: 'task-notification' } }
         : {}),
-  } as unknown as SessionMessage;
+  } as unknown as Entry;
 }
 
 // How full the context window is, as the CLI last showed it in its status line (CLI 2.1.293): the tokens the last
@@ -651,6 +675,8 @@ const HOOKED = [
   'PostToolUseFailure',
   'Notification',
   'Stop',
+  'StopFailure',
+  'Elicitation',
 ];
 // Its status line command also keeps the last of what the CLI hands it at `statusPath`, which carries the quota its
 // replies were answered with (see `statusLineQuota`). A status line of the user's own, from these settings or the user
@@ -669,6 +695,7 @@ export function terminalSettings(
   rules?: AutoModeRules,
   // The session's project on one of the user's computers, which a removal there may not take either.
   devicePath?: string,
+  managed = false,
 ) {
   const read = settingsPath ? JSON.parse(readFileSync(settingsPath, 'utf8')) : {};
   const settings = rules ? withAutoMode(read, rules) : read;
@@ -682,6 +709,10 @@ export function terminalSettings(
   // The CLI asks about a removal on one of the user's computers as it does about one here (removal-hook.ts).
   hooks.PreToolUse = [
     ...(Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : []),
+    {
+      matcher: 'Bash|Monitor|Agent|Task|Workflow',
+      hooks: [{ type: 'command', command: `{ cat; echo; } >> ${quote(hooksPath)}` }],
+    },
     {
       matcher: 'Bash|Monitor',
       hooks: [{ type: 'command', command: removalHookCommand(devicePath) }],
@@ -714,6 +745,9 @@ export function terminalSettings(
       hooks,
       statusLine,
       ...idleSettings,
+      // `default` in the CLI's settings schema is the classic renderer, not auto-selection.
+      // Only server-started PTYs need it for delivery; don't change the user's settings.
+      ...(managed ? { tui: 'default' } : {}),
       disableAllHooks: false,
     }),
     { mode: 0o600 },
@@ -732,6 +766,10 @@ export type TerminalHook = {
   session_id?: unknown;
   transcript_path?: unknown;
   notification_type?: unknown;
+  prompt?: unknown;
+  tool_name?: unknown;
+  tool_use_id?: unknown;
+  tool_response?: unknown;
 };
 // The hooks written since `offset`, up to the last whole line, and where the next read starts. A tool's hook carries
 // what the tool was given and what it returned, so the file grows with every command the terminal runs.
@@ -788,6 +826,7 @@ export function terminalActivity(hook: TerminalHook): TerminalActivity | undefin
     case 'PostToolUseFailure':
       return 'working';
     case 'PermissionRequest':
+    case 'Elicitation':
       return 'waiting';
     case 'Notification':
       if (hook.notification_type === 'idle_prompt') return 'idle';
@@ -797,6 +836,14 @@ export function terminalActivity(hook: TerminalHook): TerminalActivity | undefin
         : undefined;
     case 'SessionStart':
     case 'Stop':
+    case 'StopFailure':
       return 'idle';
   }
+}
+
+export function terminalHookWait(hook: TerminalHook): TerminalWait {
+  if (hook.hook_event_name === 'Elicitation' || hook.notification_type === 'elicitation_dialog')
+    return 'elicitation';
+  if (hook.tool_name === 'AskUserQuestion') return 'question';
+  return 'permission';
 }

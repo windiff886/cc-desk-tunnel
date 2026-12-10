@@ -146,12 +146,13 @@ export function takenUp(service, sessionId, ms = 10000) {
 
 // The state of one session's run as its events tell it, from the user message `since` on (or the latest one).
 export class Follow {
-  constructor(sessionId, since) {
+  constructor(sessionId, since, delivery = false) {
     this.sessionId = sessionId;
     this.since = since;
     this.started = !since;
     this.seen = 0;
     this.texts = new Map();
+    this.deliveryTexts = delivery ? [] : undefined;
     this.tools = new Map();
     this.approvals = new Map();
     // Requests answered from here, which their events may still show as waiting.
@@ -176,11 +177,14 @@ export class Follow {
         }
         break;
       case 'text.delta':
-        if (this.started)
-          this.texts.set(
-            payload.messageId,
-            (this.texts.get(payload.messageId) ?? '') + payload.text,
-          );
+        if (this.started) {
+          if (this.deliveryTexts) this.deliveryTexts.push([event.sequence, payload]);
+          else
+            this.texts.set(
+              payload.messageId,
+              (this.texts.get(payload.messageId) ?? '') + payload.text,
+            );
+        }
         break;
       case 'tool.requested':
         this.tools.set(payload.toolId, { name: payload.name, input: payload.input });
@@ -220,9 +224,16 @@ export class Follow {
     return approval && { ...approval, ...described(approval, this.tools) };
   }
   // Claude's last words since the message followed.
-  reply() {
+  reply(throughSequence) {
+    const texts = this.deliveryTexts ? new Map() : this.texts;
+    if (this.deliveryTexts && throughSequence !== undefined) {
+      for (const [sequence, payload] of this.deliveryTexts) {
+        if (sequence > throughSequence) break;
+        texts.set(payload.messageId, (texts.get(payload.messageId) ?? '') + payload.text);
+      }
+    }
     return (
-      [...this.texts.values()]
+      [...texts.values()]
         .filter((text) => text.trim())
         .at(-1)
         ?.trim() ?? ''
@@ -236,6 +247,8 @@ export class Follow {
     if (activeRun === null && (!status || !terminalStatuses.has(status.status)))
       return { state: 'completed' };
     if (!status) return undefined;
+    if (status.surface === 'terminal' && status.terminalWait === 'outcome_unknown')
+      return { state: 'unknown' };
     if (terminalStatuses.has(status.status)) return { state: status.status };
     // A terminal of ccdt: Claude has said what it had to, or the terminal waits for a choice made there.
     if (status.surface === 'terminal')
@@ -264,8 +277,17 @@ export class Follow {
       session_id: this.sessionId,
       state: stop.state,
       // A terminal waiting for a choice has not recorded its turn yet: what was said is of the turn before.
-      result: stop.state === 'awaiting_terminal' ? '' : this.reply(),
-      is_error: stop.state === 'failed',
+      result: ['awaiting_terminal', 'unknown'].includes(stop.state)
+        ? ''
+        : this.reply(stop.delivery?.throughSequence),
+      is_error: ['failed', 'unknown'].includes(stop.state),
+      ...(stop.delivery
+        ? {
+            delivery_id: stop.delivery.requestId,
+            delivery_stage: stop.delivery.stage,
+            ...(stop.delivery.reason ? { reason: stop.delivery.reason } : {}),
+          }
+        : {}),
       ...(approval ? { approval } : {}),
       ...(this.errors.length ? { errors: this.errors } : {}),
     };
@@ -282,14 +304,50 @@ export const exitOf = (state) =>
     failed: EXIT.failed,
     cancelled: EXIT.cancelled,
     running: EXIT.running,
+    unknown: EXIT.error,
   })[state] ?? EXIT.error;
+
+// Only this request's receipt can finish a TUI send. Session activity can belong to another turn.
+export function terminalStop(terminal, sentOnly = false) {
+  const delivery = terminal.delivery;
+  if (!delivery) return undefined;
+  const state =
+    delivery.stage === 'pending' ||
+    (['written', 'accepted'].includes(delivery.stage) &&
+      terminal.activity === 'waiting' &&
+      delivery.reason)
+      ? 'awaiting_terminal'
+      : delivery.stage === 'unknown'
+        ? 'unknown'
+        : delivery.stage === 'discarded' || delivery.outcome === 'interrupted'
+          ? 'cancelled'
+          : delivery.stage === 'ended'
+            ? (delivery.outcome ?? 'unknown')
+            : sentOnly && delivery.stage === 'accepted'
+              ? 'running'
+              : undefined;
+  return state ? { state, delivery } : undefined;
+}
 
 // Follows a session's run until it stops for someone or ends, or `timeoutMs` passes. `follow` carries what was learnt
 // over a lost connection: the caller signs in again and calls this once more with it. `past` is a stop already known,
 // such as background tasks running when the wait began, which is waited past to the next one. `onEvent` sees every
 // event and fragment as it arrives, for output that streams.
-export async function follow(service, follow, { deadline, past, onEvent } = {}) {
-  const stop = () => {
+export async function follow(service, follow, { deadline, past, onEvent, deliveryId } = {}) {
+  const stop = async () => {
+    if (deliveryId) {
+      try {
+        const { terminal } = await service.request({
+          type: 'terminal.delivery.get',
+          sessionId: follow.sessionId,
+          deliveryId,
+        });
+        return terminalStop(terminal);
+      } catch (error) {
+        if (service.ended) throw said(t('cli:connection.closed'), EXIT.connection);
+        throw error;
+      }
+    }
     const found = follow.stopped(service.sessions.get(follow.sessionId)?.activeRun ?? null);
     return found && found.state !== past ? found : undefined;
   };
@@ -310,14 +368,16 @@ export async function follow(service, follow, { deadline, past, onEvent } = {}) 
     });
     if (snapshot?.session) service.sessions.set(snapshot.session.id, snapshot.session);
     for (;;) {
-      const found = stop();
+      const found = await stop();
       if (found) return found;
-      if (deadline !== undefined && Date.now() >= deadline) return { state: 'running' };
+      if (deadline !== undefined && Date.now() >= deadline)
+        return { state: deliveryId ? 'unknown' : 'running' };
       await new Promise((resolve, reject) => {
-        const timer =
-          deadline === undefined
+        const timer = deliveryId
+          ? setTimeout(() => wake?.(), 250)
+          : deadline === undefined
             ? undefined
-            : setTimeout(resolve, Math.max(0, deadline - Date.now()));
+            : setTimeout(() => wake?.(), Math.max(0, deadline - Date.now()));
         const ended = () => reject(said(t('cli:connection.closed'), EXIT.connection));
         wake = () => {
           clearTimeout(timer);

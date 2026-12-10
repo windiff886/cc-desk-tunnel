@@ -748,6 +748,7 @@ export async function serveAcp(context, { input = process.stdin, output = proces
     async 'session/prompt'({ sessionId, prompt }) {
       const entry = served(sessionId);
       let made = await connected();
+      if (made.runtime === 'tui') throw new Error(t('service:runtime.acp'));
       // A terminal of ccdt the session is open in gets the prompt as if typed there; its turn is followed from what the
       // terminal does next, as its CLI records the turn only as it ends.
       const run = made.sessions.get(sessionId)?.activeRun;
@@ -808,8 +809,9 @@ export async function serveAcp(context, { input = process.stdin, output = proces
               terminalId: terminal.id,
               text: words,
               requestId: messageId,
+              source: 'acp',
             }
-          : { type: 'message.send', sessionId, text: words, requestId: messageId },
+          : { type: 'message.send', sessionId, text: words, requestId: messageId, source: 'acp' },
       );
       return { stopReason: await turn(entry) };
     },
@@ -834,8 +836,10 @@ export async function serveAcp(context, { input = process.stdin, output = proces
           );
         if (terminalStatuses.has(status.status) || status.waiting === 'background')
           return 'end_turn';
-        // A terminal's turn is over, or it waits for a choice made in that terminal.
-        if (status.surface === 'terminal' && status.activity !== 'working') return 'end_turn';
+        if (status.surface === 'terminal') {
+          if (status.activity === 'waiting') throw new Error(t('service:terminal.waiting'));
+          if (status.activity === 'idle') return 'end_turn';
+        }
       }
       await new Promise((resolve) => {
         const done = () => {

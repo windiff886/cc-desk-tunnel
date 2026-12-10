@@ -14,7 +14,7 @@ import { PROTOCOL_VERSION, serverMessageSchema } from '@cc-desk-tunnel/protocol'
 import type { Project, ServerMessage, Session, SessionEvent } from '@cc-desk-tunnel/protocol';
 import { readIdleCompaction } from '../src/idle-compaction.ts';
 import { quotas } from '../src/claude.ts';
-import { createProxyServer, upgradeHeld } from '../src/server.ts';
+import { createProxyServer, upgradeHeld, type ServerOptions } from '../src/server.ts';
 import { SessionStore } from '../src/store.ts';
 import { serviceVersion } from '../src/updates.ts';
 import { zhOf } from './fixtures/zh.ts';
@@ -37,7 +37,7 @@ class Client {
       this.messages.push(serverMessageSchema.parse(JSON.parse(raw.toString()))),
     );
   }
-  async open(authToken = token, protocolVersion = PROTOCOL_VERSION) {
+  async open(authToken = token, protocolVersion = PROTOCOL_VERSION, desktop = false) {
     await new Promise<void>((resolve, reject) => {
       this.socket.once('open', resolve);
       this.socket.once('error', reject);
@@ -50,14 +50,16 @@ class Client {
         deviceName: this.computer.name,
       }),
     );
-    this.socket.send(JSON.stringify({ type: 'device', id: this.computer.id }));
+    this.socket.send(
+      JSON.stringify({ type: 'device', id: this.computer.id, ...(desktop ? { desktop } : {}) }),
+    );
     return this.wait((message) => message.type === 'ready' || message.type === 'connection.error');
   }
   send(command: object) {
     this.socket.send(JSON.stringify(command));
   }
   async request(command: object) {
-    const requestId = randomUUID();
+    const requestId = (command as { requestId?: string }).requestId ?? randomUUID();
     this.send({ ...command, requestId });
     return this.wait((message) => message.type === 'response' && message.requestId === requestId);
   }
@@ -76,21 +78,28 @@ class Client {
   }
 }
 
-async function fixture(t: TestContext, stepMs = 2, graceMs?: number) {
+async function fixture(
+  t: TestContext,
+  stepMs = 2,
+  graceMs?: number,
+  options?: (directory: string) => Partial<ServerOptions>,
+) {
   const directory = mkdtempSync(join(tmpdir(), 'cc-desk-tunnel-test-'));
-  const server = createProxyServer({ token, dataDir: directory, stepMs, graceMs });
-  const url = await server.listen(0);
+  const values = { token, dataDir: directory, stepMs, graceMs, ...options?.(directory) };
+  let server = createProxyServer(values);
+  let url = await server.listen(0);
   const clients: Client[] = [];
   t.after(async () => {
     for (const client of clients) client.socket.terminate();
     await server.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  async function connect(computer = device) {
+  async function connect(computer = device, desktop = false) {
     const client = new Client(url, undefined, computer);
     clients.push(client);
-    assert.equal((await client.open()).type, 'ready');
-    return client;
+    const ready = await client.open(token, PROTOCOL_VERSION, desktop);
+    assert.equal(ready.type, 'ready');
+    return Object.assign(client, { ready });
   }
   async function create(client: Client) {
     const response = await client.request({
@@ -102,7 +111,22 @@ async function fixture(t: TestContext, stepMs = 2, graceMs?: number) {
     assert.ok(response.type === 'response' && response.ok && response.sessionId);
     return response.sessionId;
   }
-  return { directory, server, url, clients, connect, create };
+  return {
+    directory,
+    get server() {
+      return server;
+    },
+    url,
+    clients,
+    connect,
+    create,
+    async restart() {
+      for (const client of clients) client.socket.terminate();
+      await server.close();
+      server = createProxyServer(values);
+      url = await server.listen(0);
+    },
+  };
 }
 
 test('a plugin added while the service runs hears of a wait, its end and the end of the run', async (t) => {
@@ -1684,3 +1708,351 @@ test('clients connected before the installer for clients has arrived are told of
     sha256,
   });
 });
+
+test('the offline server starts in SDK mode and cannot switch to TUI', async (t) => {
+  const f = await fixture(t);
+  const desktop = await f.connect(device, true);
+  assert.equal(desktop.ready.runtime, 'sdk');
+  const refused = await desktop.request({ type: 'runtime.set', runtime: 'tui' });
+  assert.ok(refused.type === 'response' && !refused.ok && refused.code === 'native_unavailable');
+});
+
+async function tuiFixture(t: TestContext, overrides: Partial<ServerOptions> = {}) {
+  const f = await fixture(t, 2, 10, (directory) => {
+    const executable = join(directory, 'fake-interactive.mjs');
+    writeFileSync(
+      executable,
+      readFileSync(new URL('./fixtures/runtime-cli.mjs', import.meta.url)),
+      { mode: 0o700 },
+    );
+    const old = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(directory, 'fake-config');
+    t.after(() => {
+      if (old === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = old;
+    });
+    return {
+      claude: { executable },
+      reverseProxy: true,
+      tunnel: {},
+      files: false,
+      terminalReadyMs: 1500,
+      terminalAcceptMs: 400,
+      ...overrides,
+    };
+  });
+  const desktop = await f.connect(device, true);
+  const cli = await f.connect();
+  async function mode(runtime: 'sdk' | 'tui') {
+    const response = await desktop.request({ type: 'runtime.set', runtime });
+    assert.ok(response.type === 'response' && response.ok);
+  }
+  async function make() {
+    const response = await desktop.request({ type: 'server.session.create', title: 'TUI test' });
+    assert.ok(response.type === 'response' && response.ok && response.sessionId);
+    return response.sessionId;
+  }
+  function send(client: Client, sessionId: string, text: string, requestId = randomUUID()) {
+    return client.request({ type: 'message.send', sessionId, text, requestId });
+  }
+  const run = (sessionId: string) => f.server.store.get(sessionId).session.activeRun;
+  async function stage(client: Client, sessionId: string, deliveryId: string, expected: string) {
+    return until(async () => {
+      const response = await client.request({
+        type: 'terminal.delivery.get',
+        sessionId,
+        deliveryId,
+      });
+      assert.ok(response.type === 'response' && response.ok);
+      const receipt = response.terminal?.delivery;
+      return receipt?.stage === expected ? receipt : undefined;
+    }, `delivery ${deliveryId} to reach ${expected}`);
+  }
+  async function attach(
+    client: Client,
+    sessionId: string,
+    terminalId?: string,
+    takeover?: boolean,
+  ) {
+    const response = await client.request({
+      type: 'terminal.open',
+      sessionId,
+      terminalId,
+      takeover,
+      cols: 80,
+      rows: 24,
+    });
+    assert.ok(response.type === 'response' && response.ok, JSON.stringify(response));
+    const opened = await client.wait(
+      (m) => m.type === 'terminal.opened' && m.sessionId === sessionId,
+    );
+    assert.equal(opened.type, 'terminal.opened');
+    return opened;
+  }
+  function input(client: Client, sessionId: string, data: string) {
+    client.send({ type: 'terminal.input', sessionId, terminalId: run(sessionId)?.id, data });
+  }
+  const log = (name = 'terminal.log') => {
+    try {
+      return readFileSync(join(f.directory, name), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return '';
+    }
+  };
+  return { f, desktop, cli, mode, make, send, run, stage, attach, input, log };
+}
+
+const onPty = { skip: process.platform === 'win32' };
+
+test(
+  'TUI starts on demand without a viewer, imports the late tail, and attaches only one PTY',
+  onPty,
+  async (t) => {
+    const { f, desktop, cli, mode, make, send, run, stage, attach, log } = await tuiFixture(t);
+    assert.equal(desktop.ready.runtime, 'sdk');
+    assert.deepEqual(
+      await cli
+        .request({ type: 'runtime.set', runtime: 'tui' })
+        .then((r) => r.type === 'response' && r.code),
+      'runtime_desktop_only',
+    );
+    await mode('tui');
+    assert.deepEqual(await cli.wait((m) => m.type === 'runtime.state'), {
+      type: 'runtime.state',
+      runtime: 'tui',
+    });
+    const sessionId = await make();
+    const id = randomUUID();
+    writeFileSync(join(f.directory, 'terminal-mode'), 'slow');
+    const response = await send(cli, sessionId, 'message', id);
+    assert.ok(
+      response.type === 'response' &&
+        response.ok &&
+        response.terminal?.delivery?.stage === 'written',
+    );
+    assert.equal((await stage(cli, sessionId, id, 'ended')).outcome, 'completed');
+    const history = f.server.store.get(sessionId).events;
+    assert.ok(
+      history.some(
+        (e) =>
+          e.payload.type === 'message.user' &&
+          e.payload.messageId === id &&
+          e.runId === run(sessionId)?.id,
+      ),
+    );
+    assert.ok(
+      history.some(
+        (e) => e.payload.type === 'text.delta' && e.payload.text.includes('fixture answer'),
+      ),
+    );
+    assert.ok(
+      cli.messages.every((m) => m.type !== 'terminal.data' && m.type !== 'terminal.opened'),
+    );
+    const opened = await attach(cli, sessionId); // ccdt's existing open request, not a second process
+    assert.equal(opened.managed, true);
+    assert.equal(opened.terminalId, run(sessionId)?.id);
+    await cli.wait((m) => m.type === 'terminal.data' && m.data.includes('❯'));
+    const refused = await desktop.request({
+      type: 'terminal.open',
+      sessionId,
+      takeover: false,
+      cols: 80,
+      rows: 24,
+    });
+    assert.ok(refused.type === 'response' && refused.code === 'terminal_held');
+    cli.send({ type: 'terminal.detach', sessionId, terminalId: opened.terminalId });
+    await attach(desktop, sessionId, opened.terminalId);
+    const reconnect = await cli.request({
+      type: 'terminal.open',
+      sessionId,
+      terminalId: opened.terminalId,
+      cols: 80,
+      rows: 24,
+    });
+    assert.ok(reconnect.type === 'response' && reconnect.code === 'terminal_held');
+    desktop.send({ type: 'leave' });
+    const left = once(desktop.socket, 'close');
+    desktop.socket.close();
+    await left;
+    const other = await f.connect();
+    await attach(other, sessionId, opened.terminalId);
+    const repeated = await send(other, sessionId, 'message', id);
+    assert.ok(
+      repeated.type === 'response' && repeated.ok && repeated.terminal?.delivery?.stage === 'ended',
+    );
+    const conflict = await send(other, sessionId, 'different', id);
+    assert.ok(conflict.type === 'response' && conflict.code === 'request_conflict');
+    assert.equal(log(), 'message\n');
+    assert.equal(log('terminal-trace.log').match(/START/g)?.length, 1);
+    await f.restart();
+    const restored = await f.connect();
+    assert.equal(restored.ready.runtime, 'tui');
+    assert.equal((await stage(restored, sessionId, id, 'ended')).outcome, 'completed');
+  },
+);
+
+test(
+  'startup timeout keeps one draft until a human clears trust, or discards it explicitly',
+  onPty,
+  async (t) => {
+    const { f, desktop, cli, mode, make, send, run, stage, attach, input, log } = await tuiFixture(
+      t,
+      { terminalReadyMs: 500, terminalIdleMs: 25 },
+    );
+    await mode('tui');
+    writeFileSync(join(f.directory, 'terminal-mode'), 'trust');
+    for (const discard of [false, true]) {
+      const sessionId = await make();
+      const deliveryId = randomUUID();
+      const response = await send(
+        cli,
+        sessionId,
+        discard ? 'discarded' : 'deliver once',
+        deliveryId,
+      );
+      assert.ok(
+        response.type === 'response' &&
+          response.ok &&
+          response.terminal?.delivery?.stage === 'pending',
+      );
+      assert.equal(run(sessionId)?.activity, 'waiting');
+      assert.equal(run(sessionId)?.terminalWait, 'readiness_timeout');
+      assert.equal(run(sessionId)?.terminalDraft?.requestId, deliveryId);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const opened = await attach(desktop, sessionId, run(sessionId)?.id);
+      if (discard) {
+        const r = await desktop.request({
+          type: 'terminal.draft.discard',
+          sessionId,
+          terminalId: opened.terminalId,
+          deliveryId,
+        });
+        assert.ok(r.type === 'response' && r.ok);
+      }
+      input(desktop, sessionId, 'y');
+      await stage(cli, sessionId, deliveryId, discard ? 'discarded' : 'ended');
+      await desktop.request({ type: 'terminal.close', sessionId, terminalId: opened.terminalId });
+    }
+    assert.equal(log(), 'deliver once\n');
+    assert.doesNotMatch(log('terminal-trace.log'), /ENTER_ON/);
+  },
+);
+
+test(
+  'a modal appearing after paste does not receive Enter, and unknown written requests are not resent',
+  onPty,
+  async (t) => {
+    const { f, desktop, cli, mode, make, send, run, stage, attach, input, log } =
+      await tuiFixture(t);
+    await mode('tui');
+    let sessionId = await make();
+    const blocked = await send(cli, sessionId, 'ambush');
+    assert.ok(
+      blocked.type === 'response' &&
+        blocked.ok &&
+        blocked.terminal?.delivery?.reason === 'terminal_unready',
+    );
+    assert.equal(run(sessionId)?.terminalDraft?.manual, true);
+    const opened = await attach(desktop, sessionId, run(sessionId)?.id);
+    input(desktop, sessionId, '\x15'); // Clear the screen by hand, never re-paste an ambiguous draft.
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(log(), '');
+    assert.doesNotMatch(log('terminal-trace.log'), /ENTER_ON/);
+    await desktop.request({ type: 'terminal.close', sessionId, terminalId: opened.terminalId });
+
+    sessionId = await make();
+    const id = randomUUID();
+    cli.send({ type: 'message.send', sessionId, text: 'noack', requestId: id });
+    await until(() => log().includes('noack\n'), 'the write reached the fixture');
+    cli.socket.terminate();
+    const other = await f.connect();
+    await stage(other, sessionId, id, 'unknown');
+    const repeated = await send(other, sessionId, 'noack', id);
+    assert.ok(
+      repeated.type === 'response' &&
+        repeated.ok &&
+        repeated.terminal?.delivery?.stage === 'unknown',
+    );
+    assert.equal(log(), 'noack\n');
+  },
+);
+
+test(
+  'idle TTL and capacity reclaim only an unattached, empty managed PTY without background work',
+  onPty,
+  async (t) => {
+    const { desktop, mode, make, send, run, stage, attach } = await tuiFixture(t, {
+      maxRuns: 1,
+      terminalIdleMs: 600,
+    });
+    await mode('tui');
+    const first = await make();
+    const next = await make();
+    let id = randomUUID();
+    await send(desktop, first, 'idle', id);
+    await stage(desktop, first, id, 'ended');
+    const opened = await attach(desktop, first, run(first)?.id);
+    let reply = await send(desktop, next, 'not before detach');
+    assert.ok(reply.type === 'response' && reply.code === 'capacity');
+    desktop.send({ type: 'terminal.detach', sessionId: first, terminalId: opened.terminalId });
+    id = randomUUID();
+    reply = await send(desktop, next, 'reclaim for capacity', id);
+    assert.ok(reply.type === 'response' && reply.ok);
+    assert.equal(run(first), null);
+    await stage(desktop, next, id, 'ended');
+    await until(() => run(next) === null, 'idle TTL');
+    id = randomUUID();
+    await send(desktop, next, 'background', id);
+    await stage(desktop, next, id, 'ended');
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    assert.equal(run(next)?.activity, 'idle');
+    reply = await send(desktop, first, 'cannot reclaim background');
+    assert.ok(reply.type === 'response' && reply.code === 'capacity');
+    await desktop.request({ type: 'terminal.close', sessionId: next, terminalId: run(next)?.id });
+    await send(desktop, first, 'permission');
+    await until(() => run(first)?.terminalWait === 'permission', 'permission wait');
+    assert.ok(run(first));
+    reply = await send(desktop, next, 'cannot reclaim waiting');
+    assert.ok(reply.type === 'response' && reply.code === 'capacity');
+  },
+);
+
+test(
+  'switching to SDK drains managed turns and closes managed idle PTYs, not manual opens',
+  onPty,
+  async (t) => {
+    const { desktop, mode, make, send, run, stage, attach, input } = await tuiFixture(t, {
+      maxRuns: 5,
+    });
+    await mode('tui');
+    const idle = await make();
+    const id = randomUUID();
+    await send(desktop, idle, 'idle', id);
+    await stage(desktop, idle, id, 'ended');
+    const waiting = await make();
+    const waitId = randomUUID();
+    await send(desktop, waiting, 'permission', waitId);
+    await until(() => run(waiting)?.terminalWait === 'permission', 'permission wait');
+    const working = await make();
+    const workId = randomUUID();
+    await send(desktop, working, 'hold', workId);
+    const manual = await make();
+    const opened = await attach(desktop, manual);
+    assert.equal(opened.managed, undefined);
+    await attach(desktop, waiting, run(waiting)?.id);
+    await attach(desktop, working, run(working)?.id);
+    await mode('sdk');
+    await until(() => run(idle) === null, 'managed idle closed on switch');
+    for (const sessionId of [waiting, working]) {
+      const refused = await send(desktop, sessionId, 'new SDK turn');
+      assert.ok(refused.type === 'response' && refused.code === 'runtime_switching');
+    }
+    input(desktop, waiting, 'y');
+    input(desktop, working, '\x1b');
+    assert.equal((await stage(desktop, waiting, waitId, 'ended')).outcome, 'completed');
+    assert.equal((await stage(desktop, working, workId, 'ended')).outcome, 'interrupted');
+    await until(() => run(waiting) === null && run(working) === null, 'managed close after import');
+    assert.equal(run(manual)?.id, opened.terminalId);
+  },
+);

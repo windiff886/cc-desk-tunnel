@@ -22,9 +22,14 @@ import type {
   ServiceUpdate,
   Session,
   SessionEvent,
+  TerminalControl,
 } from '@cc-desk-tunnel/protocol';
 
 type Response = Extract<ServerMessage, { type: 'response' }>;
+export type TerminalMessage = Extract<
+  ServerMessage,
+  { type: 'terminal.opened' | 'terminal.data' | 'terminal.detached' | 'terminal.closed' }
+>;
 // What a page from the service holds whole: every event of the session in (after, through].
 function covered(page: HistoryPage, command?: NewCommand): Range {
   if (command?.type === 'session.subscribe' && page.mode === 'append')
@@ -154,6 +159,7 @@ export type ClientState = {
   selectedId: string | null;
   error: string | null;
   adapter: 'simulation' | 'claude-code';
+  runtime: Extract<ServerMessage, { type: 'ready' }>['runtime'];
   // The Windows installer version the service offers, if any.
   release: string | null;
   // The service's version and where it stands against the published releases, if it follows them.
@@ -207,6 +213,7 @@ export class ProxyClient {
     selectedId: null,
     error: null,
     adapter: 'simulation',
+    runtime: 'sdk',
     release: null,
     service: null,
     update: null,
@@ -286,6 +293,18 @@ export class ProxyClient {
   };
   // What the service tells of a session that it alone sees (see `session.notice`), told to those listening.
   private notices = new Set<(notice: { sessionId: string; kind: SessionNotice }) => void>();
+  // Terminal screen bytes are not events and never enter the conversation or history cache.
+  private terminals = new Set<(message: TerminalMessage) => void>();
+  onTerminal = (listener: (message: TerminalMessage) => void) => {
+    this.terminals.add(listener);
+    return () => {
+      this.terminals.delete(listener);
+    };
+  };
+  terminalControl(command: TerminalControl) {
+    if (this.state.status === 'connected' && this.socket?.readyState === WebSocket.OPEN)
+      this.socket.send(JSON.stringify(command));
+  }
   onNotice = (listener: (notice: { sessionId: string; kind: SessionNotice }) => void) => {
     this.notices.add(listener);
     return () => {
@@ -464,7 +483,13 @@ export class ProxyClient {
           deviceName: credentials.device!.name,
         }),
       );
-      socket.send(JSON.stringify({ type: 'device', id: credentials.device!.id }));
+      socket.send(
+        JSON.stringify({
+          type: 'device',
+          id: credentials.device!.id,
+          ...(typeof window !== 'undefined' && window.desktop ? { desktop: true } : {}),
+        }),
+      );
     };
     socket.onmessage = ({ data }) => {
       if (this.socket !== socket) return;
@@ -503,6 +528,15 @@ export class ProxyClient {
         request.parts = undefined;
         request.following = undefined;
         for (const item of [...page, ...following]) receive(item);
+        return;
+      }
+      if (
+        message.type === 'terminal.opened' ||
+        message.type === 'terminal.data' ||
+        message.type === 'terminal.detached' ||
+        message.type === 'terminal.closed'
+      ) {
+        for (const listener of this.terminals) listener(message);
         return;
       }
       if (message.type === 'session.deleted') this.cancelHistory(message.sessionId);
@@ -548,6 +582,7 @@ export class ProxyClient {
           selectedId,
           error: null,
           adapter: message.adapter,
+          runtime: message.runtime,
           release: message.client?.version ?? null,
           service: message.version,
           update: message.update ?? null,
@@ -559,6 +594,8 @@ export class ProxyClient {
           this.disk.retain(message.sessions.map((session) => session.id));
         }
         if (selectedId) this.present(selectedId);
+      } else if (message.type === 'runtime.state') {
+        this.update({ runtime: message.runtime });
       } else if (message.type === 'response') {
         const request = this.pending.get(message.requestId);
         if (!request) return;
@@ -580,6 +617,8 @@ export class ProxyClient {
           );
         }
       } else if (message.type === 'connection.error') {
+        // A control frame can cross a detach or close on the wire. The terminal frames report the actual change.
+        if (message.code === 'terminal_inactive') return;
         this.update({
           error: message.phrase ? say(message.phrase, message.message) : message.message,
         });

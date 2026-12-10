@@ -61,6 +61,8 @@ import type {
   EventPayload,
   TerminalActivity,
   TerminalActor,
+  TerminalDelivery,
+  TerminalWait,
   Fragment,
   ServerMessage,
   Session,
@@ -92,6 +94,7 @@ import { statusLineQuota } from './native-controls.ts';
 import { completeOnboarding } from './native-onboarding.ts';
 import { readNativeSettings, updateNativeSettings } from './native-settings.ts';
 import { readInstructions, writeInstructions } from './native-instructions.ts';
+import { checkTurnRuntime, readRuntime, writeRuntime } from './runtime.ts';
 import {
   ccMcpServerName,
   removeTerminalMcpConfig,
@@ -99,7 +102,8 @@ import {
   trackMcpFailures,
   writeTerminalMcpConfig,
 } from './mcp.ts';
-import type { NativeTerminal } from './native-terminal.ts';
+import type { NativeTerminal, ProgramReport } from './native-terminal.ts';
+import { pasteText } from './terminal-paste.ts';
 import {
   activitySteps,
   focusIn,
@@ -107,6 +111,8 @@ import {
   terminalActivity,
   TerminalFollow,
   terminalHooks,
+  terminalHookWait,
+  unpasted,
   terminalSettings,
   watchPath,
 } from './terminal-transcript.ts';
@@ -145,6 +151,7 @@ type Peer = {
   address: string;
   authenticated: boolean;
   browser?: string;
+  desktop?: boolean;
   origin?: string;
   // A browser that came through a trusted proxy, which serves it the proxy's certificate.
   proxied?: boolean;
@@ -234,7 +241,13 @@ export type Run = {
 type Terminal = {
   id: string;
   sessionId: string;
-  // The connection showing it. The terminal outlives a lost connection by `graceMs`.
+  managed: boolean;
+  retiring?: boolean;
+  starting?: Promise<void>;
+  delivery?: Delivery;
+  checking?: boolean;
+  idleSince?: number;
+  // Human-opened terminals outlive a lost connection by `graceMs`; managed ones have their own reclaim rules.
   owner?: Peer;
   // Whether the window showing it is in front of the user, as that window reports it to the CLI, which asks for it
   // (focus reports); unknown until it does.
@@ -259,6 +272,14 @@ type Terminal = {
     offset: number;
     heard: Promise<void>;
     activity?: TerminalActivity;
+    reason?: TerminalWait;
+    cliActivity?: TerminalActivity;
+    cliReason?: TerminalWait;
+    // A Bash/Monitor/Agent can leave work behind without a complete OSC task inventory.
+    background?: Set<string>;
+    backgroundUnknown?: Set<string>;
+    // The last main-session OSC state processed in order with the import.
+    state?: string;
     at: string;
     // The connection showing it and the name of its computer, as the session tells them.
     connectionId: string;
@@ -273,7 +294,22 @@ type Terminal = {
     recordQueued?: boolean;
   };
 };
-const INTERRUPTS = new Set(['\x1b', '\x03', '\x1b[27u', '\x1b[99;5u']);
+type Delivery = {
+  command: string;
+  text: string;
+  receipt: TerminalDelivery;
+  inProgress?: boolean;
+  retry?: boolean;
+  manual?: boolean;
+  transcript?: boolean;
+  baseline?: string;
+  terminalEnd?: TerminalDelivery['outcome'];
+  timeout?: ReturnType<typeof setTimeout>;
+};
+const TERMINAL_IDLE_MS = 30 * 60_000;
+const TERMINAL_READY_MS = 8_000;
+const TERMINAL_ACCEPT_MS = 10_000;
+const TERMINAL_POLL_MS = 250;
 // One of the user's computers, while it is connected or expected back: its connections, the door its commands
 // go through, and the wait that ends its runs if it stays away.
 type Seat = {
@@ -287,6 +323,11 @@ type Seat = {
 };
 type Login = { process: NativeLogin; owner: Peer; url?: string };
 type CommandOf<T extends Command['type']> = Extract<Command, { type: T }>;
+type TurnCommand = CommandOf<'message.send' | 'session.compact' | 'run.continue' | 'terminal.send'>;
+type TurnReceipt = {
+  sessionId: string;
+  terminal?: { activity?: TerminalActivity; delivery?: TerminalDelivery };
+};
 export type ServerOptions = {
   token: string;
   dataDir: string;
@@ -302,6 +343,9 @@ export type ServerOptions = {
   // How many native runs and terminals may be going at once, over all connections; by default what the
   // memory of this machine holds.
   maxRuns?: number;
+  terminalIdleMs?: number;
+  terminalReadyMs?: number;
+  terminalAcceptMs?: number;
   // Following the published releases; absent, the service neither looks for nor installs newer versions.
   updates?: Omit<UpdateOptions, 'clientDir'>;
   // How long the runs of a computer go on after its last connection broke, for it to come back to. By default
@@ -330,6 +374,7 @@ export function createProxyServer(options: ServerOptions) {
       'Native mode requires TLS or explicit reverse proxy mode, and the execution channel.',
     );
   const store = new SessionStore(options.dataDir);
+  let runtime = readRuntime(store.directory);
   const usage = new UsageLog(store.database);
   usage.attribute((sessionId) => {
     try {
@@ -352,6 +397,7 @@ export function createProxyServer(options: ServerOptions) {
   const runs = new Map<string, Run>();
   const mutations = new Map<string, 'status' | 'session'>();
   const terminals = new Map<string, Terminal>();
+  const deliveryStarts = new Map<string, { command: string; result: Promise<TurnReceipt> }>();
   const seats = new Map<string, Seat>();
   // Last notified set of failed injected device MCP servers per session, to avoid repeating notices on every turn.
   const mcpFailureNotified = new Map<string, string>();
@@ -694,9 +740,9 @@ export function createProxyServer(options: ServerOptions) {
     presence = text;
     broadcast(message);
   }
-  function room() {
+  function room(reserved = 0) {
     if (!options.claude) return;
-    if (runs.size + terminals.size >= capacity)
+    if (runs.size + terminals.size - reserved >= capacity)
       throw new DomainError('capacity', phrase('service:capacity', { count: capacity }));
     // The count is a guess made at start; what other programs on the machine take shows only now.
     const free = memoryFree();
@@ -731,7 +777,7 @@ export function createProxyServer(options: ServerOptions) {
     const event = store.append(sessionId, runId, payload, at);
     if (!quiet) broadcast({ type: 'session.event', event }, sessionId);
     if (!untold) events.observe(event);
-    if (payload.type === 'native.metrics' && payload.cacheTtl)
+    if (runtime === 'sdk' && payload.type === 'native.metrics' && payload.cacheTtl)
       compactions.arm(
         sessionId,
         Date.parse(event.createdAt),
@@ -745,10 +791,11 @@ export function createProxyServer(options: ServerOptions) {
   }
   // Each session's last turn sets when it is compacted while idle, as after the service starts or the setting changes.
   function armCompactions() {
-    if (!compactions.settings.enabled) return;
+    if (runtime === 'tui' || !compactions.settings.enabled) return;
     for (const session of store.list()) if (!session.activeRun) armCompaction(session.id);
   }
   function armCompaction(sessionId: string) {
+    if (runtime === 'tui') return;
     const turn = store.lastCachedTurn(sessionId);
     if (turn) compactions.arm(sessionId, turn.endedAt, turn.metrics);
   }
@@ -759,20 +806,13 @@ export function createProxyServer(options: ServerOptions) {
   // it is not sent, and the cache lapses as it would have.
   function compactIdle(sessionId: string) {
     if (closing || !options.claude || quotas.exhausted()) return;
-    const terminal = terminals.get(sessionId);
-    if (terminal) return compactTerminal(terminal);
     try {
       const { session } = store.get(sessionId);
-      if (session.activeRun || !session.device) return;
-      submit(undefined, { type: 'session.compact', requestId: randomUUID(), sessionId }, session);
-      const run = runs.get(sessionId);
-      if (run)
-        emit(run, {
-          type: 'native.notice',
-          text: phrase('service:notice.cacheExpiring', {
-            count: compactions.settings.afterMinutes,
-          }),
-        });
+      return routeTurn(
+        undefined,
+        { type: 'session.compact', requestId: randomUUID(), sessionId },
+        session,
+      );
     } catch {
       // As many runs as the service holds are going, or the session's native record is gone: left as it is.
     }
@@ -787,8 +827,19 @@ export function createProxyServer(options: ServerOptions) {
     if (!terminal.process || continued.elsewhere || !turn) return;
     const tokens = terminalContext(terminal)?.usedTokens;
     if (tokens !== undefined && tokens < compactions.settings.minTokens) return;
-    if (continued.activity !== 'idle' || !(await terminal.process.atPrompt())) return false;
-    if (closing || terminals.get(terminal.sessionId) !== terminal) return;
+    if (terminal.retiring || terminal.delivery || continued.activity !== 'idle') return false;
+    const process = terminal.process;
+    if (closing || runtime === 'tui' || terminals.get(terminal.sessionId) !== terminal) return;
+    const result = await process.deliver(
+      '/compact',
+      () =>
+        runtime === 'sdk' &&
+        !terminal.delivery &&
+        gateTerminal(terminal) &&
+        continued.activity === 'idle',
+    );
+    if (result === 'pasted') showTerminal(terminal, 'waiting', 'terminal_unready');
+    if (result !== 'written') return false;
     record(
       terminal.sessionId,
       terminal.id,
@@ -800,7 +851,7 @@ export function createProxyServer(options: ServerOptions) {
       },
       { untold: true },
     );
-    await terminal.process.submit('/compact');
+    return true;
   }
   // Records what has arrived of the output the run is in the middle of.
   function settle(run: Run) {
@@ -1207,55 +1258,58 @@ export function createProxyServer(options: ServerOptions) {
   async function closeTerminal(peer: Peer, command: CommandOf<'terminal.close'>) {
     const terminal = terminals.get(command.sessionId);
     if (!terminal || terminal.id !== command.terminalId) return;
+    await terminal.starting;
     if (terminal.owner !== peer) terminal.closedBy ??= peer;
     await terminal.process?.close();
   }
-  // A window's message to the CLI of the terminal holding the session. Not while the CLI waits on a choice, which the
-  // text would answer. A command after a slash is the CLI's, as typed there. A message begun with `!` is a message:
-  // the CLI would run the rest as a shell command at once, unasked, which no one sending from elsewhere means; begun
-  // with a space, it is not (CLI 2.1.321).
-  async function sendToTerminal(command: CommandOf<'terminal.send'>) {
-    const terminal = terminals.get(command.sessionId);
-    if (!terminal?.process || terminal.id !== command.terminalId)
-      throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
-    if (terminal.continued.activity === 'waiting')
-      throw new DomainError('terminal_waiting', phrase('service:terminal.waiting'));
-    if ((await terminal.process.atPrompt()) === false)
-      throw new DomainError('terminal_unready', phrase('service:terminal.unready'));
-    await terminal.process.submit(command.text.startsWith('!') ? ` ${command.text}` : command.text);
-  }
-  // The terminal occupies its session like a run does, so other connections see it as busy.
+  // Opening is an attach when the session already holds a CLI. Only an explicit takeover can displace
+  // someone on a fresh open; a connection resuming an ID never takes it away from its new owner.
   async function openTerminal(peer: Peer, command: CommandOf<'terminal.open'>, session: Session) {
-    if (!options.claude)
-      throw new DomainError('native_unavailable', phrase('service:simulation.noTerminal'));
-    const running = terminals.get(command.sessionId);
-    // A ccdt back from a lost connection shows its terminal again, and does not take the session up anew once it ended.
+    const running = terminals.get(session.id);
     if (command.terminalId && running?.id !== command.terminalId)
       throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
-    if (running?.process) return attachTerminal(peer, running, command);
-    // The terminal's own CLI takes care of the session while it is held.
-    compactions.cancel(command.sessionId);
-    if (terminals.has(command.sessionId) || runs.has(command.sessionId) || mutations.size)
+    const terminal = running ?? (await startTerminal(peer, session, command, false));
+    await terminal.starting;
+    if (!terminal.process?.live)
+      throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
+    if (
+      ((command.terminalId && command.takeover !== true) || command.takeover === false) &&
+      terminal.owner &&
+      terminal.owner !== peer
+    )
+      throw new DomainError('terminal_held', phrase('service:terminal.held'));
+    await attachTerminal(peer, terminal, command);
+  }
+  // Reserve the session before any async work. Both entry points use the same interactive argv and environment.
+  async function startTerminal(
+    peer: Peer,
+    session: Session,
+    size: { cols: number; rows: number },
+    managed: boolean,
+  ) {
+    const claude = options.claude;
+    if (!claude)
+      throw new DomainError('native_unavailable', phrase('service:simulation.noTerminal'));
+    compactions.cancel(session.id);
+    if (terminals.has(session.id) || runs.has(session.id) || mutations.size)
       throw new DomainError('native_busy', phrase('service:terminal.busy'));
     const device = target(peer, session);
-    const ssh = seats.get(device)?.door?.ssh;
-    if (!ssh && device !== serverDevice.id)
+    if (device !== serverDevice.id && !seats.get(device)?.door?.ssh)
       throw new DomainError('execution_offline', phrase('service:device.notReadyShort'));
-    room();
     const id = randomUUID();
     const directory = join(store.directory, 'terminals');
     const current: Terminal = {
       id,
-      sessionId: command.sessionId,
-      owner: peer,
+      sessionId: session.id,
+      managed,
       device,
       continued: {
         follow: new TerminalFollow(
-          command.sessionId,
-          (payload, at) => terminalEvent(current, payload, at),
+          session.id,
+          (payload, at, queued) => terminalEvent(current, payload, at, queued),
           () =>
-            getSessionMessages(command.sessionId, {
-              dir: nativeDirectory(store.directory, nativeRoot(command.sessionId)),
+            getSessionMessages(session.id, {
+              dir: nativeDirectory(store.directory, nativeRoot(session.id)),
               includeSystemMessages: true,
             }),
         ),
@@ -1265,17 +1319,17 @@ export function createProxyServer(options: ServerOptions) {
         statusPath: join(directory, `${id}.status`),
         offset: 0,
         heard: Promise.resolve(),
-        activity: 'idle',
+        activity: managed ? 'working' : 'idle',
         at: new Date().toISOString(),
         connectionId: peer.id,
-        holder: peer.name,
+        holder: managed ? '' : peer.name,
       },
     };
     terminals.set(current.sessionId, current);
-    try {
+    const starting = async () => {
       const { NativeTerminal, terminalArguments, terminalEnvironment } =
         await import('./native-terminal.ts');
-      const cwd = prepareNativeDirectory(options.claude, store.directory, nativeRoot(session.id));
+      const cwd = prepareNativeDirectory(claude, store.directory, nativeRoot(session.id));
       const resume = !!(await getSessionInfo(session.id, { dir: cwd }));
       const messages = await getSessionMessages(session.id, {
         dir: cwd,
@@ -1294,12 +1348,13 @@ export function createProxyServer(options: ServerOptions) {
       terminalSettings(
         current.continued.settingsPath,
         current.continued.hooksPath,
-        options.claude.settingsPath,
+        claude.settingsPath,
         current.continued.statusPath,
         undefined,
         compactions.settings,
         autoModeRules(session.projectPath, execution, cwd),
         execution ? session.projectPath : undefined,
+        managed,
       );
       const mcp = deviceMcpInjection(device, session.projectPath);
       if (mcp) {
@@ -1307,13 +1362,19 @@ export function createProxyServer(options: ServerOptions) {
         if (writeTerminalMcpConfig(mcpConfigPath, mcp.servers))
           current.continued.mcpConfigPath = mcpConfigPath;
       }
-      if (closing || peer.socket.readyState !== WebSocket.OPEN)
-        throw new Error('Connection closed');
-      completeOnboarding();
+      if (closing || (!managed && peer.socket.readyState !== WebSocket.OPEN))
+        throw new DomainError('terminal_failed', phrase('service:terminal.startFailed'));
+      if (current.retiring)
+        throw new DomainError('runtime_switching', phrase('service:runtime.switching'));
+      // Recheck the execution seat after loading the record; the original door may have gone away.
+      const ssh = seats.get(device)?.door?.ssh;
+      if (device !== serverDevice.id && (!ssh || !seats.get(device)?.door?.ready))
+        throw new DomainError('execution_offline', phrase('service:device.notReadyShort'));
+      if (!managed) completeOnboarding();
       const reach = sessionSsh(store.directory, session.id, ssh, session.device?.id);
       current.process = new NativeTerminal(
-        options.claude.executable,
-        terminalArguments(options.claude, session, {
+        claude.executable,
+        terminalArguments(claude, session, {
           resume,
           settingsPath: current.continued.settingsPath,
           ...(current.continued.mcpConfigPath
@@ -1331,10 +1392,11 @@ export function createProxyServer(options: ServerOptions) {
         }),
         {
           cwd,
-          cols: command.cols,
-          rows: command.rows,
-          env: terminalEnvironment(options.claude, process.env, reach),
-          status: (activity) => void heardTerminal(current, false, activity),
+          cols: size.cols,
+          rows: size.rows,
+          attached: false,
+          env: terminalEnvironment(claude, process.env, reach),
+          report: (report) => void heardTerminal(current, false, report),
           screen: {
             detached: () => {
               if (current.owner)
@@ -1362,10 +1424,12 @@ export function createProxyServer(options: ServerOptions) {
           clearTimeout(current.idle);
           const { hooksPath, mcpConfigPath, settingsPath, statusPath } = current.continued;
           for (const stop of current.continued.stops) stop();
+          const last = current.delivery;
           await heardTerminal(current, true);
+          const unknown = last?.receipt.stage === 'unknown';
           // A terminal that said nothing leaves no native session: its record, with nothing in it, would keep the
           // session's ID from a chat run or the next terminal, which the CLI refuses it to as one in use.
-          if (current.continued.follow.empty)
+          if (current.continued.follow.empty && !current.continued.elsewhere)
             await deleteSession(current.sessionId, { dir: cwd }).catch(() => {});
           else
             record(
@@ -1384,7 +1448,13 @@ export function createProxyServer(options: ServerOptions) {
           record(
             current.sessionId,
             current.id,
-            { type: 'run.status', status: 'completed', surface: 'terminal', connectionId: peer.id },
+            {
+              type: 'run.status',
+              status: unknown ? 'failed' : 'completed',
+              surface: 'terminal',
+              ...(unknown ? { terminalWait: 'outcome_unknown' as const } : {}),
+              connectionId: current.continued.connectionId,
+            },
             { quiet: true },
           );
           updated(current.sessionId);
@@ -1403,26 +1473,20 @@ export function createProxyServer(options: ServerOptions) {
           if (compactions.settings.enabled) armCompaction(current.sessionId);
         },
       );
-      record(
-        command.sessionId,
-        current.id,
-        {
-          type: 'run.status',
-          status: 'running',
-          surface: 'terminal',
-          activity: current.continued.activity,
-          connectionId: peer.id,
-          holder: peer.name,
-        },
-        { quiet: true },
-      );
-      updated(command.sessionId);
+      showTerminal(current, current.continued.activity!, undefined, true);
       current.continued.stops.push(
         watchPath(current.continued.hooksPath, 500, () => hookChanged(current)),
         watchPath(current.continued.statusPath, 1000, () => terminalStatus(current)),
       );
-      send(peer, { type: 'terminal.opened', sessionId: command.sessionId, terminalId: current.id });
-    } catch {
+    };
+    try {
+      current.starting = (async () => {
+        await terminalRoom(1, current);
+        await starting();
+      })();
+      await current.starting;
+      return current;
+    } catch (error) {
       await current.process?.close();
       if (!current.process) {
         rmSync(current.continued.settingsPath, { force: true });
@@ -1431,7 +1495,10 @@ export function createProxyServer(options: ServerOptions) {
         rmSync(current.continued.statusPath, { force: true });
       }
       if (terminals.get(current.sessionId) === current) terminals.delete(current.sessionId);
+      if (error instanceof DomainError) throw error;
       throw new DomainError('terminal_failed', phrase('service:terminal.startFailed'));
+    } finally {
+      current.starting = undefined;
     }
   }
   // Another look at a terminal that keeps running. The connection that showed it is told it no longer does.
@@ -1451,46 +1518,114 @@ export function createProxyServer(options: ServerOptions) {
       });
     terminal.owner = peer;
     terminal.focused = undefined;
+    terminal.idleSince = undefined;
     clearTimeout(terminal.idle);
-    if (continued.connectionId !== peer.id) {
-      continued.connectionId = peer.id;
-      continued.holder = peer.name;
-      record(
-        sessionId,
-        terminalId,
-        {
-          type: 'run.status',
-          status: 'running',
-          surface: 'terminal',
-          activity: continued.activity,
-          connectionId: peer.id,
-          holder: peer.name,
-        },
-        { quiet: true },
-      );
-      updated(sessionId);
-    }
-    send(peer, { type: 'terminal.opened', sessionId, terminalId });
+    continued.connectionId = peer.id;
+    continued.holder = peer.name;
+    showTerminal(terminal, continued.activity!, continued.reason, true);
+    send(peer, {
+      type: 'terminal.opened',
+      sessionId,
+      terminalId,
+      ...(terminal.managed ? { managed: true } : {}),
+    });
     await terminal.process!.attach(command.cols, command.rows);
   }
-  // The connection that showed a terminal that continues its session was lost, or stopped taking its output. As
-  // with a run, the CLI goes on for `graceMs`, for the client to come back and show it again; then it ends.
-  function detachTerminal(terminal: Terminal) {
+  // Detaching a managed terminal never schedules a grace-period close.
+  function detachTerminal(terminal: Terminal, keep = false) {
     terminal.owner = undefined;
     terminal.focused = undefined;
     terminal.process?.detach();
     clearTimeout(terminal.idle);
-    terminal.idle = setTimeout(() => {
-      const task = terminal.process?.close();
-      if (task) track(task);
-    }, graceMs);
+    if (terminal.managed && terminal.process?.live && terminal.continued.holder) {
+      terminal.continued.holder = '';
+      showTerminal(terminal, terminal.continued.activity!, terminal.continued.reason, true);
+    }
+    if (!terminal.managed && !keep)
+      terminal.idle = setTimeout(() => {
+        const task = terminal.process?.close();
+        if (task) track(task);
+      }, graceMs);
   }
-  // What the hooks of a terminal that continues its session wrote since they were last read: the session shows what
-  // its CLI is doing, and a turn that ended is settled once the record holds its end (see `turnWritten`). Reads go one
-  // at a time, and the last, when the terminal `ended`, records what is left. `told` is what the CLI is doing as it
-  // says so itself (see `programStatus`), or as a key that interrupts it implies; it holds when no hook came since. A
-  // turn the user stops runs no hook, so its end is known only this way.
-  function heardTerminal(terminal: Terminal, ended = false, told?: TerminalActivity) {
+  function showTerminal(
+    terminal: Terminal,
+    activity: TerminalActivity,
+    reason?: TerminalWait,
+    force = false,
+  ) {
+    const { continued, delivery } = terminal;
+    if (!force && continued.activity === activity && continued.reason === reason) return;
+    continued.activity = activity;
+    continued.reason = reason;
+    if (activity !== 'idle') terminal.idleSince = undefined;
+    record(terminal.sessionId, terminal.id, {
+      type: 'run.status',
+      status: 'running',
+      surface: 'terminal',
+      activity,
+      connectionId: continued.connectionId,
+      holder: continued.holder,
+      ...(terminal.managed ? { managedTerminal: true } : {}),
+      ...(reason ? { terminalWait: reason } : {}),
+      ...(activity === 'waiting' && delivery?.receipt.stage === 'pending'
+        ? {
+            terminalDraft: {
+              requestId: delivery.receipt.requestId,
+              preview: delivery.text.slice(0, 160),
+              manual: !!delivery.manual,
+            },
+          }
+        : {}),
+    });
+    updated(terminal.sessionId);
+  }
+
+  function receipt(terminal: Terminal, delivery: Delivery, changes: Partial<TerminalDelivery>) {
+    delivery.receipt = { ...delivery.receipt, ...changes };
+    store.saveTerminalDelivery(terminal.sessionId, delivery.command, delivery.receipt);
+  }
+
+  function endDelivery(
+    terminal: Terminal,
+    delivery: Delivery,
+    outcome?: TerminalDelivery['outcome'],
+  ) {
+    clearTimeout(delivery.timeout);
+    receipt(
+      terminal,
+      delivery,
+      outcome
+        ? {
+            stage: 'ended',
+            outcome,
+            reason: undefined,
+            throughSequence: store.lastSequence(terminal.sessionId),
+          }
+        : { stage: 'unknown', reason: 'outcome_unknown' },
+    );
+    if (terminal.delivery === delivery) terminal.delivery = undefined;
+    if (!outcome && terminal.process?.live)
+      showTerminal(terminal, 'waiting', 'outcome_unknown', true);
+  }
+
+  function acceptDelivery(terminal: Terminal, text: string) {
+    const delivery = terminal.delivery;
+    if (!delivery || (delivery.receipt.stage !== 'written' && !delivery.manual)) return;
+    if (unpasted(text).trim() !== delivery.text.trim()) return;
+    clearTimeout(delivery.timeout);
+    delivery.manual = false;
+    receipt(terminal, delivery, { stage: 'accepted', reason: undefined });
+  }
+
+  function waitingDraft(terminal: Terminal, delivery: Delivery, reason: TerminalWait) {
+    if (delivery.receipt.reason === reason && terminal.continued.reason === reason) return;
+    receipt(terminal, delivery, { stage: 'pending', reason });
+    showTerminal(terminal, 'waiting', reason, true);
+  }
+
+  // Hooks and OSC are observations, not replies. Only a new, imported transcript tail can
+  // certify a successful Stop; OSC identifies errors and interrupts without pretending they succeeded.
+  function heardTerminal(terminal: Terminal, ended = false, report?: ProgramReport) {
     const { continued } = terminal;
     const task = continued.heard
       .then(async () => {
@@ -1498,42 +1633,139 @@ export function createProxyServer(options: ServerOptions) {
         const { hooks, offset } = terminalHooks(continued.hooksPath, continued.offset);
         continued.offset = offset;
         const said: TerminalActivity[] = [];
-        for (const hook of hooks) {
-          if (typeof hook.session_id === 'string' && hook.session_id !== terminal.sessionId)
-            continued.elsewhere = true;
-          else if (!continued.follow.reader && typeof hook.transcript_path === 'string' && !ended)
-            followRecord(terminal, hook.transcript_path);
-          if (hook.hook_event_name === 'UserPromptSubmit' && !continued.elsewhere)
-            continued.follow.submitted();
-          const activity = terminalActivity(hook);
-          if (activity) said.push(activity);
+        let end: TerminalDelivery['outcome'];
+        if (report) {
+          const { state } = report;
+          if (state === 'working') said.push('working');
+          else if (state === 'blocked') {
+            said.push('waiting');
+            continued.cliReason = report.reason;
+          } else if (state === 'done' || state === 'idle' || state === 'error') {
+            said.push('idle');
+            if (state === 'done') end = 'completed';
+            if (state === 'error') end = 'failed';
+            if (state === 'idle' && continued.state === 'working') end = 'interrupted';
+          }
+          continued.state = state;
         }
-        if (told && !hooks.length) said.push(told);
-        const stopped = told === 'idle' && !hooks.length && continued.activity !== 'idle';
-        if (ended || stopped || hooks.some((hook) => terminalActivity(hook) === 'idle')) {
+        for (const hook of hooks) {
+          if (typeof hook.session_id === 'string' && hook.session_id !== terminal.sessionId) {
+            continued.elsewhere = true;
+            continue;
+          }
+          if (!continued.follow.reader && typeof hook.transcript_path === 'string')
+            followRecord(terminal, hook.transcript_path, ended);
+          const name = hook.hook_event_name;
+          if (name === 'UserPromptSubmit') {
+            continued.follow.submitted();
+            if (typeof hook.prompt === 'string') acceptDelivery(terminal, hook.prompt);
+            // A second prompt can be the next turn, even if several hooks were read together.
+            end = undefined;
+          }
+          if (name === 'Stop') end = end === 'failed' || end === 'interrupted' ? end : 'completed';
+          else if (name === 'StopFailure') end = 'failed';
+          if (['Bash', 'Monitor', 'Agent', 'Task', 'Workflow'].includes(String(hook.tool_name))) {
+            const toolId = typeof hook.tool_use_id === 'string' ? hook.tool_use_id : undefined;
+            if (name === 'PreToolUse')
+              (continued.backgroundUnknown ??= new Set()).add(toolId ?? '?');
+            if (toolId && name === 'PostToolUseFailure')
+              continued.backgroundUnknown?.delete(toolId);
+            if (toolId && name === 'PostToolUse') {
+              const response = hook.tool_response as Record<string, unknown> | undefined;
+              const backgroundId =
+                response?.backgroundTaskId ??
+                (response?.status === 'async_launched'
+                  ? (response.agentId ?? response.taskId)
+                  : undefined);
+              if (typeof backgroundId === 'string') {
+                (continued.background ??= new Set()).add(backgroundId);
+                continued.backgroundUnknown?.delete(toolId);
+              } else if (
+                (hook.tool_name === 'Bash' &&
+                  typeof response?.stdout === 'string' &&
+                  typeof response.stderr === 'string') ||
+                (response?.status === 'completed' && hook.tool_name !== 'Monitor')
+              )
+                continued.backgroundUnknown?.delete(toolId);
+            }
+          }
+          const activity = terminalActivity(hook);
+          if (activity) {
+            said.push(activity);
+            if (activity === 'waiting') continued.cliReason = terminalHookWait(hook);
+          }
+        }
+        // A done/error report may have arrived in the same batch as the submit hook.
+        if (!end && report?.state === 'done') end = 'completed';
+        if (!end && report?.state === 'error') end = 'failed';
+        if (
+          !end &&
+          report?.state === 'idle' &&
+          terminal.delivery?.receipt.stage === 'accepted' &&
+          continued.cliActivity === 'working'
+        )
+          end = 'interrupted';
+        if (end || ended) {
+          const delivery = terminal.delivery;
+          if (end && delivery && !delivery.inProgress) delivery.terminalEnd = end;
           if (!ended) await turnWritten(terminal);
           await settleTerminal(terminal);
           terminalTurnEnded(terminal);
+          finishTerminalTurn(terminal, ended);
+        } else if (continued.elsewhere) {
+          if (terminal.delivery) endDelivery(terminal, terminal.delivery);
+          await settleTerminal(terminal);
         }
         if (ended) return;
-        const steps = activitySteps(continued.activity, said);
-        if (!steps.length) return;
+        const steps = activitySteps(continued.cliActivity, said);
         for (const step of steps) {
-          continued.activity = step;
-          record(terminal.sessionId, terminal.id, {
-            type: 'run.status',
-            status: 'running',
-            surface: 'terminal',
-            activity: step,
-            connectionId: continued.connectionId,
-            holder: continued.holder,
-          });
+          const reason = terminal.process?.report?.reason ?? continued.cliReason;
+          continued.cliActivity = step;
+          if (terminal.delivery?.receipt.stage === 'pending') {
+            if (!terminal.delivery.inProgress)
+              waitingDraft(
+                terminal,
+                terminal.delivery,
+                terminal.retiring
+                  ? 'runtime_switching'
+                  : step === 'waiting'
+                    ? (reason ?? 'pending_draft')
+                    : (terminal.delivery.receipt.reason ?? 'pending_draft'),
+              );
+          } else if (step === 'idle' && terminal.delivery) {
+            // A bare idle report cannot finish an unconfirmed delivery.
+            continue;
+          } else {
+            showTerminal(terminal, step, step === 'waiting' ? reason : undefined);
+          }
         }
-        updated(terminal.sessionId);
+        if (continued.elsewhere) showTerminal(terminal, 'waiting', 'unknown_screen');
       })
-      .catch(() => {});
+      .catch(() => {
+        if (terminal.delivery) endDelivery(terminal, terminal.delivery);
+        else if (!ended && terminal.process?.live)
+          showTerminal(terminal, 'waiting', 'outcome_unknown');
+      });
     continued.heard = task;
     return task;
+  }
+
+  function finishTerminalTurn(terminal: Terminal, exited = false) {
+    const delivery = terminal.delivery;
+    if (!delivery || delivery.inProgress) return;
+    if (terminal.continued.elsewhere) {
+      endDelivery(terminal, delivery);
+    } else if (delivery.terminalEnd && delivery.receipt.stage === 'accepted') {
+      const tail = terminal.continued.follow.reader?.ended;
+      const outcome = delivery.terminalEnd;
+      if (delivery.transcript && tail && tail !== delivery.baseline)
+        endDelivery(terminal, delivery, outcome);
+      else if (outcome !== 'completed' && delivery.transcript)
+        endDelivery(terminal, delivery, outcome);
+      else if (outcome === 'failed') endDelivery(terminal, delivery, 'failed');
+      else endDelivery(terminal, delivery);
+    } else if (exited || (delivery.terminalEnd && delivery.receipt.stage === 'written'))
+      endDelivery(terminal, delivery);
   }
   // The system tells of one change to a file several times: a read is asked for once until it begins.
   function hookChanged(terminal: Terminal) {
@@ -1544,9 +1776,9 @@ export function createProxyServer(options: ServerOptions) {
   // The CLI's record of the session, read as the CLI writes it, from where it is when a hook names it: a turn shows
   // here part by part as it goes, a moment after the terminal (see `TerminalFollow`). Nothing the CLI writes before
   // its first hook is a turn's. Reads go one at a time, with those of the hooks.
-  function followRecord(terminal: Terminal, path: string) {
-    terminal.continued.follow.follow(path);
-    terminal.continued.stops.push(watchPath(path, 1000, () => recordChanged(terminal)));
+  function followRecord(terminal: Terminal, path: string, ended: boolean) {
+    terminal.continued.follow.follow(path, true);
+    if (!ended) terminal.continued.stops.push(watchPath(path, 1000, () => recordChanged(terminal)));
   }
   function recordChanged(terminal: Terminal) {
     const { continued } = terminal;
@@ -1583,11 +1815,19 @@ export function createProxyServer(options: ServerOptions) {
   // Records what a terminal's CLI wrote, each at the time the CLI recorded it, after what was recorded of its turns
   // before and no later than now. What the terminal was doing is recorded as it happens, and does not move them: a
   // turn keeps the times it took.
-  function terminalEvent(terminal: Terminal, payload: EventPayload, at?: string) {
+  function terminalEvent(terminal: Terminal, payload: EventPayload, at?: string, queued = false) {
     const { continued } = terminal;
     const now = new Date().toISOString();
     const time = at && !Number.isNaN(Date.parse(at)) ? new Date(at).toISOString() : now;
     continued.at = time < continued.at ? continued.at : time > now ? now : time;
+    const delivery = terminal.delivery;
+    if (payload.type === 'message.user' && delivery && !delivery.transcript) {
+      if (!queued) acceptDelivery(terminal, payload.text);
+      if (delivery.receipt.stage === 'accepted' && payload.text.trim() === delivery.text.trim()) {
+        if (!queued) delivery.transcript = true;
+        payload = { ...payload, messageId: delivery.receipt.requestId };
+      }
+    }
     // What the terminal's CLI wrote in its own record is read back: the terminal's waits are told as they happen.
     record(terminal.sessionId, terminal.id, payload, { at: continued.at, untold: true });
   }
@@ -1644,18 +1884,6 @@ export function createProxyServer(options: ServerOptions) {
       context,
       usage: store.lastMetrics(terminal.sessionId)?.usage ?? null,
     });
-  }
-  // A turn the user interrupts runs no hook and leaves nothing in the CLI's record (CLI 2.1.293). A key that
-  // interrupts it, typed while the CLI works, with no hook after it in a while, is taken for the end of the turn:
-  // Esc and Ctrl+C, as they arrive plain or in the kitty keyboard protocol.
-  function interruptingTerminal(terminal: Terminal, data: string) {
-    const { continued } = terminal;
-    if (continued.activity !== 'working' || !INTERRUPTS.has(data)) return;
-    const { offset } = continued;
-    setTimeout(() => {
-      if (continued.activity === 'working' && continued.offset === offset)
-        void heardTerminal(terminal, false, 'idle');
-    }, 2000).unref();
   }
   // A turn of a terminal that continues its session ended, or the terminal did: what its CLI added to the native
   // session is settled in the session as the events of a chat run (see `TerminalFollow`). Moving on to another native
@@ -1789,6 +2017,414 @@ export function createProxyServer(options: ServerOptions) {
       mutations.delete(command.sessionId);
     }
   }
+  function terminalReceipt(terminal: Terminal, delivery: Delivery): TurnReceipt {
+    return {
+      sessionId: terminal.sessionId,
+      terminal: { activity: terminal.continued.activity, delivery: delivery.receipt },
+    };
+  }
+
+  function gateTerminal(terminal: Terminal) {
+    const { continued, process: p } = terminal;
+    return (
+      !closing &&
+      !terminal.retiring &&
+      !!p?.live &&
+      !continued.elsewhere &&
+      continued.cliActivity !== 'working' &&
+      continued.cliActivity !== 'waiting' &&
+      (!terminal.managed ||
+        terminal.device === serverDevice.id ||
+        !!seats.get(terminal.device)?.door?.ready) &&
+      // An unread hook may be a blocking event or a native session switch.
+      terminalHooks(continued.hooksPath, continued.offset).hooks.length === 0
+    );
+  }
+
+  async function attemptTerminal(terminal: Terminal, delivery: Delivery) {
+    if (delivery.inProgress || delivery.manual || terminal.delivery !== delivery) return;
+    const p = terminal.process;
+    if (!p?.live || !gateTerminal(terminal)) return;
+    delivery.inProgress = true;
+    let result;
+    try {
+      result = await p.deliver(
+        delivery.text,
+        () => terminal.delivery === delivery && gateTerminal(terminal),
+        () => {
+          delivery.baseline = terminal.continued.follow.reader?.ended;
+          receipt(terminal, delivery, { stage: 'written', reason: undefined });
+        },
+      );
+    } catch {
+      endDelivery(terminal, delivery);
+      return;
+    } finally {
+      delivery.inProgress = false;
+    }
+    if (terminal.delivery !== delivery) return;
+    if (!p.live) {
+      endDelivery(terminal, delivery);
+      return;
+    }
+    if (result === 'pasted') {
+      // The text may still be on screen. Do not paste it again, send Enter, or try to delete it.
+      delivery.manual = true;
+      waitingDraft(terminal, delivery, 'terminal_unready');
+    } else if (result === 'written') {
+      showTerminal(terminal, 'working', undefined, true);
+      delivery.timeout = setTimeout(() => {
+        if (terminal.delivery !== delivery || delivery.receipt.stage !== 'written') return;
+        endDelivery(terminal, delivery);
+        record(terminal.sessionId, terminal.id, {
+          type: 'native.notice',
+          text: phrase('service:terminal.outcomeUnknown'),
+        });
+      }, options.terminalAcceptMs ?? TERMINAL_ACCEPT_MS);
+      delivery.timeout.unref();
+    }
+  }
+
+  function reclaimable(terminal: Terminal, detached: boolean) {
+    const { continued, process: p } = terminal;
+    return (
+      terminal.managed &&
+      (!detached || !terminal.owner) &&
+      !terminal.delivery &&
+      !continued.backgroundUnknown?.size &&
+      !p?.background &&
+      ![...(continued.background ?? [])].some(
+        (id) => !continued.follow.reader?.completedTasks.has(id),
+      ) &&
+      continued.activity === 'idle' &&
+      // check immediately before closing, not just when the last input was sent
+      !!p?.stillReady &&
+      !continued.elsewhere &&
+      terminalHooks(continued.hooksPath, continued.offset).hooks.length === 0
+    );
+  }
+
+  async function terminalRoom(reserved: number, starting?: Terminal) {
+    try {
+      return room(reserved);
+    } catch (error) {
+      if (!(error instanceof DomainError) || error.code !== 'capacity') throw error;
+    }
+    const idle = [...terminals.values()]
+      .filter(
+        (terminal) =>
+          terminal !== starting &&
+          terminal.managed &&
+          !terminal.owner &&
+          !terminal.delivery &&
+          terminal.continued.activity === 'idle',
+      )
+      .sort((a, b) => (a.idleSince ?? Infinity) - (b.idleSince ?? Infinity));
+    for (const terminal of idle) {
+      if (closing) break;
+      if ((await terminal.process?.ready()) && reclaimable(terminal, true)) {
+        await terminal.process!.close();
+        try {
+          return room(reserved);
+        } catch (error) {
+          if (!(error instanceof DomainError) || error.code !== 'capacity') throw error;
+        }
+      }
+    }
+    room(reserved);
+  }
+
+  async function maintainTerminal(terminal: Terminal) {
+    const p = terminal.process;
+    if (!p?.live || terminal.checking) return;
+    terminal.checking = true;
+    try {
+      const { delivery, continued } = terminal;
+      if (
+        delivery?.receipt.stage === 'pending' &&
+        delivery.retry &&
+        !delivery.manual &&
+        !terminal.retiring &&
+        !delivery.inProgress
+      ) {
+        await attemptTerminal(terminal, delivery);
+        return;
+      }
+      if (terminal.delivery || (!terminal.managed && !continued.reason)) return;
+      if (!(await p.ready()) || !p.stillReady || terminal.delivery || continued.elsewhere) {
+        terminal.idleSince = undefined;
+        return;
+      }
+      // Readiness may return after the human dismissed a menu or after a delivery became unknown.
+      if (continued.cliActivity === 'working' || continued.cliActivity === 'waiting') return;
+      if (continued.activity !== 'idle') {
+        if (
+          continued.reason !== 'outcome_unknown' &&
+          continued.reason !== 'unknown_screen' &&
+          continued.reason !== 'readiness_timeout' &&
+          continued.reason !== 'pending_draft'
+        )
+          return;
+        showTerminal(terminal, 'idle');
+      }
+      if (!reclaimable(terminal, !terminal.retiring)) {
+        terminal.idleSince = undefined;
+        return;
+      }
+      terminal.idleSince ??= Date.now();
+      if (
+        terminal.retiring ||
+        Date.now() - terminal.idleSince >= (options.terminalIdleMs ?? TERMINAL_IDLE_MS)
+      )
+        await p.close();
+    } finally {
+      terminal.checking = false;
+    }
+  }
+
+  const terminalPoll = setInterval(() => {
+    if (closing) return;
+    for (const terminal of terminals.values())
+      if (terminal.managed || terminal.delivery || terminal.continued.reason)
+        track(maintainTerminal(terminal).catch(() => {}));
+  }, TERMINAL_POLL_MS);
+  terminalPoll.unref();
+
+  async function deliverTurn(
+    peer: Peer,
+    command: TurnCommand,
+    session: Session,
+    terminal: Terminal | undefined,
+    text: string,
+  ): Promise<TurnReceipt> {
+    const tui = runtime === 'tui';
+    if (terminal?.retiring)
+      throw new DomainError('runtime_switching', phrase('service:runtime.switching'));
+    if (command.type === 'terminal.send' && terminal?.id !== command.terminalId)
+      throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
+    if (terminal && !terminal.process?.live) {
+      if (terminal.starting)
+        throw new DomainError('terminal_busy', phrase('service:terminal.delivering'));
+      throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
+    }
+    const p = terminal?.process;
+    if (
+      terminal?.delivery ||
+      terminal?.continued.cliActivity === 'working' ||
+      p?.report?.state === 'working'
+    )
+      throw new DomainError('terminal_busy', phrase('service:terminal.delivering'));
+    if (terminal?.continued.elsewhere)
+      throw new DomainError('terminal_inactive', phrase('service:notice.terminalSwitched'));
+    if (!terminal && !tui)
+      throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
+    if (
+      terminal?.managed &&
+      terminal.device !== serverDevice.id &&
+      !seats.get(terminal.device)?.door?.ready
+    )
+      throw new DomainError('execution_offline', phrase('service:device.notReadyShort'));
+    if (!tui && terminal?.continued.activity === 'waiting')
+      throw new DomainError('terminal_waiting', phrase('service:terminal.waiting'));
+    text = pasteText(text);
+    if (!text.trim() || (text.trimStart().startsWith('/') && text !== '/compact'))
+      throw new DomainError('terminal_interactive', phrase('service:terminal.interactive'));
+    if (text.trimStart().startsWith('!')) text = ' ' + text;
+    const fresh = !terminal;
+    terminal ??= await startTerminal(peer, session, { cols: 100, rows: 30 }, true);
+    if (terminal.retiring || (tui && runtime !== 'tui'))
+      throw new DomainError('runtime_switching', phrase('service:runtime.switching'));
+    if (terminal.delivery)
+      throw new DomainError('terminal_busy', phrase('service:terminal.delivering'));
+    const delivery: Delivery = {
+      command: JSON.stringify(command),
+      text,
+      receipt: { requestId: command.requestId, terminalId: terminal.id, stage: 'pending' },
+      inProgress: false,
+    };
+    terminal.delivery = delivery;
+    // The ledger is created before any PTY bytes can be written; socket liveness is irrelevant thereafter.
+    receipt(terminal, delivery, {});
+    const until = Date.now() + (options.terminalReadyMs ?? TERMINAL_READY_MS);
+    do {
+      await attemptTerminal(terminal, delivery);
+      if (delivery.receipt.stage !== 'pending' || delivery.manual || terminal.delivery !== delivery)
+        return terminalReceipt(terminal, delivery);
+      if (!terminal.process?.live || terminal.retiring || terminal.continued.elsewhere) break;
+      if (
+        !fresh ||
+        terminal.process.report?.state === 'blocked' ||
+        terminal.continued.cliActivity === 'waiting'
+      )
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    } while (Date.now() < until);
+    if (!terminal.process?.live || terminal.continued.elsewhere) endDelivery(terminal, delivery);
+    else
+      waitingDraft(
+        terminal,
+        delivery,
+        terminal.process.report?.reason ??
+          (terminal.continued.cliActivity === 'waiting'
+            ? terminal.continued.cliReason
+            : undefined) ??
+          (terminal.retiring
+            ? 'runtime_switching'
+            : fresh
+              ? 'readiness_timeout'
+              : 'unknown_screen'),
+      );
+    return terminalReceipt(terminal, delivery);
+  }
+
+  // No entry detours into SDK when TUI is selected. SDK holds its own retiring run; a managed
+  // terminal likewise holds the session until its native record has been imported on close.
+  function routeTurn(
+    peer: Peer,
+    command: TurnCommand,
+    session: Session,
+  ): string | Promise<string | TurnReceipt>;
+  function routeTurn(
+    peer: undefined,
+    command: CommandOf<'session.compact'>,
+    session: Session,
+  ): void | Promise<boolean | void>;
+  function routeTurn(
+    peer: Peer | undefined,
+    command: TurnCommand,
+    session: Session,
+  ): string | void | Promise<string | boolean | void | TurnReceipt> {
+    const { sessionId } = command;
+    const terminal = terminals.get(sessionId);
+    if (!peer) {
+      if (runtime === 'tui') return;
+      if (terminal) return compactTerminal(terminal);
+      if (session.activeRun || !session.device || command.type !== 'session.compact') return;
+      submit(undefined, command, session, '/compact');
+      const run = runs.get(sessionId);
+      if (run)
+        emit(run, {
+          type: 'native.notice',
+          text: phrase('service:notice.cacheExpiring', {
+            count: compactions.settings.afterMinutes,
+          }),
+        });
+      return;
+    }
+    const source = 'source' in command ? command.source : undefined;
+    const deferred = (error: unknown) =>
+      source === 'schedule' &&
+      error instanceof DomainError &&
+      ['runtime_switching', 'terminal_busy', 'terminal_waiting'].includes(error.code)
+        ? new DomainError('schedule_deferred', wordsOf(error))
+        : error;
+    try {
+      checkTurnRuntime(runtime, {
+        browser: !!peer.browser,
+        acp: source === 'acp',
+        sdkRun: runs.has(sessionId),
+      });
+      if (
+        peer.browser &&
+        (terminal?.managed || (command.type === 'terminal.send' && terminal?.retiring))
+      )
+        throw new DomainError('runtime_browser', phrase('service:runtime.browser'));
+    } catch (error) {
+      throw deferred(error);
+    }
+    const request = JSON.stringify(command);
+    const prior = store.terminalDelivery(sessionId, command.requestId);
+    const key = sessionId + ':' + command.requestId;
+    const starting = deliveryStarts.get(key);
+    if (prior || starting) {
+      if ((prior?.command ?? starting?.command) !== request)
+        throw new DomainError('request_conflict', phrase('service:request.conflict'));
+      if (starting) return starting.result;
+      return Promise.resolve({
+        sessionId,
+        terminal: { activity: terminal?.continued.activity, delivery: prior!.receipt },
+      });
+    }
+    if (mutations.has(sessionId))
+      throw new DomainError('session_busy', phrase('service:session.updating'));
+    if (source === 'schedule' && runs.has(sessionId))
+      throw new DomainError('schedule_deferred', phrase('service:run.active'));
+    if (updates?.installing)
+      throw new DomainError('service_upgrading', phrase('service:update.upgrading'));
+    const text = turnText(command);
+    if (command.type !== 'terminal.send' && alreadySubmitted(command, text)) return sessionId;
+    if (runtime === 'tui' || terminal || command.type === 'terminal.send') {
+      const result = deliverTurn(peer, command, session, terminal, text)
+        .catch((error) => {
+          throw deferred(error);
+        })
+        .finally(() => deliveryStarts.delete(key));
+      deliveryStarts.set(key, { command: request, result });
+      return result;
+    }
+    try {
+      if (!runs.has(sessionId)) room();
+    } catch (error) {
+      if (!(error instanceof DomainError) || error.code !== 'capacity') throw error;
+      return terminalRoom(0).then(() => {
+        // Recheck routing and ownership after the victim finished importing its record.
+        const current = routeTurn(peer, command, store.get(sessionId).session);
+        return current;
+      });
+    }
+    submit(peer, command, session, text);
+    return sessionId;
+  }
+  function turnText(command: TurnCommand) {
+    return command.type === 'session.compact'
+      ? '/compact'
+      : command.type === 'run.continue'
+        ? CONTINUE
+        : command.text;
+  }
+  function setRuntime(peer: Peer, next: typeof runtime) {
+    if (!peer.desktop)
+      throw new DomainError('runtime_desktop_only', phrase('service:runtime.desktopOnly'));
+    if (next === 'tui' && !options.claude)
+      throw new DomainError('native_unavailable', phrase('service:runtime.unavailable'));
+    if (next === runtime) return;
+    try {
+      writeRuntime(store.directory, next);
+    } catch {
+      throw new DomainError('runtime_save_failed', phrase('service:runtime.saveFailed'));
+    }
+    runtime = next;
+    compactions.clear();
+    if (next === 'tui') {
+      // Retirement is latched on each SDK process: toggling back cannot revive its input or queued work.
+      for (const run of runs.values()) {
+        run.input?.retire();
+        run.controls.retire?.();
+      }
+    } else {
+      for (const terminal of terminals.values()) {
+        if (!terminal.managed) continue;
+        terminal.retiring = true;
+        if (terminal.delivery?.receipt.stage === 'pending' && !terminal.delivery.inProgress)
+          waitingDraft(terminal, terminal.delivery, 'runtime_switching');
+        track(maintainTerminal(terminal).catch(() => {}));
+      }
+      armCompactions();
+    }
+    broadcast({ type: 'runtime.state', runtime });
+  }
+  // An SDK request ID is durable across connections and runtime switches.
+  function alreadySubmitted(
+    command: Exclude<TurnCommand, CommandOf<'terminal.send'>>,
+    text: string,
+  ) {
+    const existing = store.userMessage(command.sessionId, command.requestId);
+    if (existing?.payload.type !== 'message.user') return false;
+    const scenario = command.type === 'message.send' ? command.scenario : 'chat';
+    if (existing.payload.text !== text || existing.payload.scenario !== scenario)
+      throw new DomainError('request_conflict', phrase('service:request.conflict'));
+    return true;
+  }
   // A message starts a run on the computer the session is on, or joins the native run going there. Compacting
   // is the native /compact command sent as a message. The service compacts an idle session from no connection
   // (`peer` absent; see `compactIdle`).
@@ -1796,6 +2432,7 @@ export function createProxyServer(options: ServerOptions) {
     peer: Peer | undefined,
     command: CommandOf<'message.send' | 'session.compact' | 'run.continue'>,
     session: Session,
+    text: string,
   ) {
     if (command.type === 'session.compact' && !options.claude)
       throw new DomainError('native_unavailable', phrase('service:simulation.noCompaction'));
@@ -1804,20 +2441,14 @@ export function createProxyServer(options: ServerOptions) {
     const continued = command.type === 'run.continue';
     if (continued && session.activeRun)
       throw new DomainError('run_active', phrase('service:run.active'));
-    const text =
-      command.type === 'session.compact' ? '/compact' : continued ? CONTINUE : command.text;
     const scenario = command.type === 'message.send' ? command.scenario : 'chat';
-    // A repeated request ID is the same message arriving again, not a second message.
-    const existing = store.userMessage(command.sessionId, command.requestId);
-    if (existing?.payload.type === 'message.user') {
-      if (existing.payload.text !== text || existing.payload.scenario !== scenario)
-        throw new DomainError('request_conflict', phrase('service:request.conflict'));
-      return;
-    }
+    if (alreadySubmitted(command, text)) return;
     if (session.activeRun) {
       const active = runs.get(command.sessionId);
       if (!options.claude || command.type !== 'message.send' || !active?.input)
         throw new DomainError('run_active', phrase('service:run.active'));
+      if (active.input.retiring)
+        throw new DomainError('runtime_switching', phrase('service:runtime.switching'));
       if (active.controller.signal.aborted)
         throw new DomainError('run_finishing', phrase('service:run.stopping'));
       active.input.assertWritable();
@@ -1987,7 +2618,7 @@ export function createProxyServer(options: ServerOptions) {
   }
 
   // Resolves to the session ID carried in the response frame; account and usage commands have none.
-  async function execute(peer: Peer, command: Command): Promise<string | undefined> {
+  async function execute(peer: Peer, command: Command): Promise<string | TurnReceipt | undefined> {
     if (isWebCommand(command)) {
       send(
         peer,
@@ -2001,7 +2632,11 @@ export function createProxyServer(options: ServerOptions) {
       return undefined;
     }
     switch (command.type) {
+      case 'runtime.set':
+        setRuntime(peer, command.runtime);
+        return undefined;
       case 'server.session.create': {
+        // Creation reserves a session; its first message still goes through routeTurn.
         const session = store.createOnServer(
           command.requestId,
           command.title,
@@ -2269,6 +2904,13 @@ export function createProxyServer(options: ServerOptions) {
       }
     }
     const { session } = store.get(command.sessionId);
+    switch (command.type) {
+      case 'terminal.send':
+      case 'message.send':
+      case 'session.compact':
+      case 'run.continue':
+        return routeTurn(peer, command, session);
+    }
     // Native status reads leave the stored history available, including to other windows.
     const readingHistory =
       command.type === 'session.subscribe' || command.type === 'session.history';
@@ -2289,11 +2931,49 @@ export function createProxyServer(options: ServerOptions) {
         });
         return command.sessionId;
       case 'terminal.close':
+        if (peer.browser && (runtime === 'tui' || terminals.get(session.id)?.managed))
+          throw new DomainError('runtime_browser', phrase('service:runtime.browser'));
         await closeTerminal(peer, command);
         return command.sessionId;
-      case 'terminal.send':
-        await sendToTerminal(command);
-        return command.sessionId;
+      case 'terminal.delivery.get': {
+        const previous = store.terminalDelivery(session.id, command.deliveryId);
+        if (!previous) throw new DomainError('terminal_inactive', phrase('service:terminal.ended'));
+        const terminal = terminals.get(session.id);
+        const current = terminal?.id === previous.receipt.terminalId ? terminal : undefined;
+        const reason =
+          current?.delivery?.receipt.requestId === command.deliveryId
+            ? current?.continued.reason
+            : undefined;
+        return {
+          sessionId: session.id,
+          terminal: {
+            activity: current?.continued.activity,
+            delivery: { ...previous.receipt, ...(reason ? { reason } : {}) },
+          },
+        };
+      }
+      case 'terminal.draft.discard': {
+        const terminal = terminals.get(session.id);
+        const delivery = terminal?.delivery;
+        if (
+          !terminal ||
+          terminal.id !== command.terminalId ||
+          !delivery ||
+          delivery.receipt.requestId !== command.deliveryId ||
+          delivery.receipt.stage !== 'pending' ||
+          delivery.inProgress
+        )
+          throw new DomainError('terminal_unready', phrase('service:terminal.unready'));
+        receipt(terminal, delivery, { stage: 'discarded', reason: undefined });
+        terminal.delivery = undefined;
+        showTerminal(
+          terminal,
+          'waiting',
+          terminal.process?.report?.reason ?? 'unknown_screen',
+          true,
+        );
+        return session.id;
+      }
       case 'terminal.open':
         await openTerminal(peer, command, session);
         return command.sessionId;
@@ -2361,11 +3041,6 @@ export function createProxyServer(options: ServerOptions) {
       )
     )
       throw new DomainError('native_busy', phrase('service:session.inCcdt'));
-    if (
-      updates?.installing &&
-      (command.type === 'message.send' || command.type === 'session.compact')
-    )
-      throw new DomainError('service_upgrading', phrase('service:update.upgrading'));
     switch (command.type) {
       case 'session.configure':
         broadcast({
@@ -2396,11 +3071,6 @@ export function createProxyServer(options: ServerOptions) {
         break;
       case 'session.fork':
         return fork(peer, command, session);
-      case 'message.send':
-      case 'session.compact':
-      case 'run.continue':
-        submit(peer, command, session);
-        break;
     }
     return command.sessionId;
   }
@@ -2427,6 +3097,7 @@ export function createProxyServer(options: ServerOptions) {
         protocolVersion: PROTOCOL_VERSION,
         connectionId: peer.id,
         adapter,
+        runtime,
         model: options.claude?.model,
         version,
         sessions: store.list(),
@@ -2484,6 +3155,7 @@ export function createProxyServer(options: ServerOptions) {
       protocolVersion: PROTOCOL_VERSION,
       connectionId: peer.id,
       adapter,
+      runtime,
       model: options.claude?.model,
       version,
       update: updates?.state,
@@ -3180,10 +3852,14 @@ export function createProxyServer(options: ServerOptions) {
     }
     try {
       if (control.type === 'terminal.input') {
+        if (current.retiring && !current.delivery && current.process?.stillReady) return; // the retired process is at its next prompt, not at a decision for this turn
         current.focused = focusIn(control.data) ?? current.focused;
-        current.process?.write(control.data);
-        interruptingTerminal(current, control.data);
-      } else if (control.type === 'terminal.resize')
+        if (current.process?.input(control.data) && !/^\x1b\[[IO]$/.test(control.data)) {
+          current.idleSince = undefined;
+          if (current.delivery?.receipt.stage === 'pending') current.delivery.retry = true;
+        }
+      } else if (control.type === 'terminal.detach') detachTerminal(current, true);
+      else if (control.type === 'terminal.resize')
         current.process?.resize(control.cols, control.rows);
       else current.process?.acknowledge(control.bytes);
     } catch {
@@ -3212,11 +3888,11 @@ export function createProxyServer(options: ServerOptions) {
       return;
     }
     const response = execute(peer, command).then(
-      (sessionId): ServerMessage => ({
+      (result): ServerMessage => ({
         type: 'response',
         requestId: command.requestId,
         ok: true,
-        sessionId,
+        ...(typeof result === 'string' ? { sessionId: result } : result),
       }),
       (error): ServerMessage => ({
         type: 'response',
@@ -3298,7 +3974,7 @@ export function createProxyServer(options: ServerOptions) {
     for (const terminal of terminals.values())
       if (terminal.owner !== peer) continue;
       // A client that said it is leaving closed its window: the terminal ends, as a local CLI's would.
-      else if (!peer.left) detachTerminal(terminal);
+      else if (!peer.left || terminal.managed) detachTerminal(terminal);
       else {
         const task = terminal.process?.close();
         if (task) track(task);
@@ -3315,7 +3991,10 @@ export function createProxyServer(options: ServerOptions) {
         const gone = phrase(
           options.claude ? 'service:stopped.disconnectedNative' : 'service:stopped.disconnected',
         );
-        if (peer.left || !waiting || !graceMs) vacate(seat, gone);
+        const managed = [...terminals.values()].some(
+          (terminal) => terminal.managed && terminal.device === seat.device,
+        );
+        if ((peer.left && !managed) || !waiting || !graceMs) vacate(seat, gone);
         else
           seat.away = setTimeout(
             () =>
@@ -3487,6 +4166,7 @@ export function createProxyServer(options: ServerOptions) {
             ...(identity.data.platform ? { platform: identity.data.platform } : {}),
           };
           peer.forwardConsent = identity.data.forwardConsent === true;
+          peer.desktop = identity.data.desktop === true;
           // With the line written when it closes, this tells which computer a connection was and how long it held.
           if (!closing)
             console.log(
@@ -3604,6 +4284,7 @@ export function createProxyServer(options: ServerOptions) {
     },
     async close() {
       closing = true;
+      clearInterval(terminalPoll);
       plugins.close();
       web.close();
       updates?.stop();

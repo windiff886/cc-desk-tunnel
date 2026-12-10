@@ -1149,6 +1149,7 @@ test('ccdt tell types into the terminal a session is open in, and at rest return
   const session = { id: sessionId, title: '终端里', projectPath: here, activeRun: run('idle') };
   const service = Object.assign(new EventEmitter(), {
     sessions: new Map([[sessionId, session]]),
+    runtime: 'tui',
     request: async (command) => {
       requests.push(command);
       // The CLI takes it up a moment later.
@@ -1156,7 +1157,7 @@ test('ccdt tell types into the terminal a session is open in, and at rest return
         session.activeRun = run('working');
         service.emit('message', { type: 'session.updated', session });
       }, 50);
-      return { type: 'response', ok: true };
+      return { type: 'response', ok: true, terminal: { activity: session.activeRun.activity } };
     },
   });
   const out = [];
@@ -1170,7 +1171,10 @@ test('ccdt tell types into the terminal a session is open in, and at rest return
     keep: async () => assert.fail('a terminal needs no execution channel kept'),
   };
   assert.equal(await tell(context, { json: true }, sessionId.slice(0, 8), ' 改一下 '), EXIT.done);
-  assert.deepEqual(requests, [{ type: 'terminal.send', sessionId, terminalId, text: '改一下' }]);
+  assert.deepEqual(
+    requests.map(({ requestId: _id, ...command }) => command),
+    [{ type: 'message.send', sessionId, text: '改一下' }],
+  );
   assert.equal(session.activeRun.activity, 'working');
   assert.deepEqual(JSON.parse(out[0]), {
     session_id: sessionId,
@@ -1183,4 +1187,166 @@ test('ccdt tell types into the terminal a session is open in, and at rest return
   out.length = err.length = 0;
   assert.equal(await tell(context, {}, sessionId.slice(0, 8), '再改'), EXIT.done);
   assert.match(err[0], /已追加到正在进行的这一轮/);
+});
+
+test('ccdt -p and tell in TUI mode report the same execution-channel refusal without resending', async () => {
+  const id = randomUUID();
+  const refusal = Object.assign(new Error('设备执行通道未就绪。'), {
+    code: 'execution_offline',
+  });
+  const requests = [];
+  const service = {
+    runtime: 'tui',
+    sessions: new Map([[id, { id, activeRun: null, title: 'existing' }]]),
+    request: async (command) => {
+      requests.push(command);
+      throw refusal;
+    },
+  };
+  const context = {
+    connect: async () => service,
+    keep: async () => service,
+    out: () => assert.fail('the run was refused'),
+    err: () => assert.fail('do not report a successful send'),
+  };
+  await assert.rejects(printTask(context, { session: id }, 'first'), refusal);
+  await assert.rejects(tell(context, {}, id, 'second'), refusal);
+  assert.deepEqual(
+    requests.map(({ requestId: _id, ...command }) => command),
+    [
+      { type: 'message.send', sessionId: id, text: 'first' },
+      { type: 'message.send', sessionId: id, text: 'second' },
+    ],
+  );
+});
+
+test('ccdt -p and tell distinguish an unsubmitted TUI draft from acceptance', async () => {
+  const id = randomUUID(),
+    terminalId = randomUUID(),
+    deliveryId = randomUUID();
+  const requests = [];
+  const service = {
+    runtime: 'tui',
+    sessions: new Map([[id, { id, activeRun: null, title: 'existing' }]]),
+    request: async (command) => {
+      requests.push(command);
+      return {
+        terminal: {
+          activity: 'waiting',
+          delivery: {
+            terminalId,
+            requestId: deliveryId,
+            stage: 'pending',
+            reason: 'readiness_timeout',
+          },
+        },
+      };
+    },
+  };
+  const out = [];
+  const context = {
+    connect: async () => service,
+    keep: async () => service,
+    release: async () => {},
+    out: (text) => out.push(JSON.parse(text)),
+    err: () => {},
+  };
+  assert.equal(await printTask(context, { session: id, json: true }, 'first'), EXIT.needsYou);
+  assert.equal(await tell(context, { json: true }, id, 'second'), EXIT.needsYou);
+  for (const result of out) {
+    assert.equal(result.state, 'awaiting_terminal');
+    assert.equal(result.delivery_stage, 'pending');
+    assert.equal(result.delivery_id, deliveryId);
+    assert.equal(result.result, '');
+  }
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every((command) => command.type === 'message.send'));
+});
+
+test('ccdt -p reports an unknown TUI receipt when the send socket is lost, without resending', async () => {
+  const id = randomUUID();
+  let sent;
+  const service = {
+    runtime: 'tui',
+    sessions: new Map([[id, { id, activeRun: null }]]),
+    request: async (command) => {
+      assert.equal(sent, undefined);
+      sent = command;
+      service.ended = true;
+      throw new Error('lost after sending');
+    },
+  };
+  const out = [];
+  const context = {
+    connect: async () => service,
+    keep: async () => service,
+    release: async () => {},
+    out: (text) => out.push(JSON.parse(text)),
+    err: () => {},
+  };
+  assert.equal(await printTask(context, { session: id, json: true }, 'once'), EXIT.error);
+  assert.equal(out[0].state, 'unknown');
+  assert.equal(out[0].delivery_id, sent.requestId);
+  assert.equal(sent.text, 'once');
+});
+
+test('ACP refuses TUI prompts and does not report a waiting terminal as end_turn in SDK mode', async (t) => {
+  const id = randomUUID(),
+    terminalId = randomUUID();
+  const session = { id, title: 'terminal', activeRun: { id: terminalId, surface: 'terminal' } };
+  const requests = [];
+  const service = Object.assign(new EventEmitter(), {
+    sessions: new Map([[id, session]]),
+    runtime: 'tui',
+    close: async () => {},
+    send({ requestId, sessionId }) {
+      queueMicrotask(() =>
+        this.emit('message', {
+          type: 'session.snapshot',
+          requestId,
+          sessionId,
+          session,
+          events: [],
+        }),
+      );
+    },
+    async request(command) {
+      requests.push(command);
+      this.emit('message', {
+        type: 'session.event',
+        event: {
+          sessionId: id,
+          runId: terminalId,
+          sequence: requests.length,
+          payload: {
+            type: 'run.status',
+            status: 'running',
+            surface: 'terminal',
+            activity: 'waiting',
+          },
+        },
+      });
+      return { ok: true };
+    },
+  });
+  const client = acpClient({ run: () => ({ context: {} }) }, () => {}, {
+    connect: async () => service,
+    keep: async (current) => current,
+    release: async () => {},
+  });
+  t.after(() => client.end());
+  assert.ok((await client.request('session/load', { sessionId: id })).result);
+  const params = { sessionId: id, prompt: [{ type: 'text', text: '继续' }] };
+  const refused = await client.request('session/prompt', params);
+  assert.match(refused.error.message, /ACP.*Claude Code TUI/);
+  assert.equal(requests.length, 0);
+
+  service.runtime = 'sdk';
+  const waiting = await client.request('session/prompt', params);
+  assert.match(waiting.error.message, /终端|terminal/);
+  assert.equal(waiting.result, undefined);
+  assert.equal(requests[0].source, 'acp');
+  assert.equal(requests[0].type, 'terminal.send');
+  client.end();
+  await client.served;
 });

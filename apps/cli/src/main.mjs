@@ -661,11 +661,22 @@ async function show(config, values, service, session, fresh) {
   const close = async () => {
     if (closing) return;
     closing = true;
-    const ending = shown.terminalId
-      ? service
-          .request({ type: 'terminal.close', sessionId: session.id, terminalId: shown.terminalId })
-          .catch(() => {})
-      : Promise.resolve();
+    if (shown.managed && shown.terminalId)
+      service.send({
+        type: 'terminal.detach',
+        sessionId: session.id,
+        terminalId: shown.terminalId,
+      });
+    const ending =
+      shown.terminalId && !shown.managed
+        ? service
+            .request({
+              type: 'terminal.close',
+              sessionId: session.id,
+              terminalId: shown.terminalId,
+            })
+            .catch(() => {})
+        : Promise.resolve();
     await Promise.race([ending, new Promise((resolve) => setTimeout(resolve, 3000))]);
     await service.close().catch(() => {});
     process.exit(129);
@@ -737,9 +748,13 @@ async function show(config, values, service, session, fresh) {
       } catch (error) {
         unwatch?.();
         // The terminal shown before the connection was lost ended meanwhile: the session is someone else's now.
-        if (error.code === 'terminal_inactive' && shown.terminalId && !service.ended) {
+        if (
+          ['terminal_inactive', 'terminal_held'].includes(error.code) &&
+          shown.terminalId &&
+          !service.ended
+        ) {
           delete shown.terminalId;
-          away = t('cli:standby.ended');
+          away = error.code === 'terminal_held' ? failureText(error) : t('cli:standby.ended');
           continue;
         }
         if (again && error.code && !service.ended && error.code !== 'version_mismatch') {

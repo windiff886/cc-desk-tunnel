@@ -1318,6 +1318,50 @@ dialog:has(.release-notes) {
 .side-closed .workspace {
   border-radius: 14px 0 0 0;
 }
+.native-terminal {
+  border-top: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.native-terminal > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 4px 12px;
+}
+.native-terminal > header > svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--muted);
+}
+.terminal-panel-status {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  font-size: 13px;
+}
+.terminal-panel-status > span {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.native-terminal > p {
+  margin: 0;
+  padding: 4px 12px 8px;
+  color: var(--danger-text);
+}
+.terminal-host {
+  height: clamp(120px, 42dvh, 540px);
+  overflow: hidden;
+  padding: 6px 10px;
+  background: #18191c;
+}
+.terminal-host .xterm {
+  height: 100%;
+}
 /* A page other than the conversation: one centred column of headings and cards. */
 .page {
   flex: 1;

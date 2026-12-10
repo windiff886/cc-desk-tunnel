@@ -276,6 +276,7 @@
     "howTo": "This ccdt is {{version}} and the server is {{service}}: run ccdt upgrade, or install the ccdt of the server’s version: {{page}}"
   },
   "next": {
+    "terminalUnknown": "Could not confirm delivery or its outcome. Nothing was resent. Check the session before retrying.",
     "plan": "Claude has written a plan and is waiting for approval:\n{{plan}}",
     "approval": "Claude asks for approval: {{tool}} {{input}}",
     "approvalSafety": "Claude asks for approval (Claude Code safety check): {{tool}} {{input}}",

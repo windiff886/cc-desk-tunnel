@@ -25,7 +25,10 @@ export async function relay(
   const done = new Promise((resolve) => (finish = resolve));
   const listen = (message) => {
     if (message.sessionId !== sessionId) return;
-    if (message.type === 'terminal.opened') shown.terminalId = message.terminalId;
+    if (message.type === 'terminal.opened') {
+      shown.terminalId = message.terminalId;
+      shown.managed = message.managed === true;
+    }
     if (message.terminalId !== shown.terminalId) return;
     if (message.type === 'terminal.data')
       // Acknowledged once written: the service holds back output the terminal has not taken yet.

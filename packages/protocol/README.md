@@ -12,6 +12,10 @@
 - 服务事件为 `session.event`，包含会话 ID、运行 ID、时间和从 1 起的会话内递增 `sequence`。每个事件落盘后才广播。实时与历史可按 sequence 去重。
 - 分片到达的输出（`text.delta`、`thinking.delta`、`tool.input.delta`、`tool.output`）在到达时以 `session.fragment` 发给订阅者：不落盘、没有 `sequence`。一段输出结束（同一运行记下任何别的事件之前，或累计满 64K 字符）时，才作为一条同类型、含全部文字的 `session.event` 落盘并广播；客户端以它取代此前拼起来的片段。`session.subscribe` 的快照之后，服务端把运行当前未结束的那一段整段补发一次。
 - `session.subscribe` 只订阅当前会话，游标为 0 时取最近一页，非零游标补齐小差量，大差量回最近页。`session.history.beforeSequence` 加载更早完整轮次，不改变订阅。`session.snapshot` 有 `requestId`、replace/prepend/append 模式、原始 first/lastSequence 游标和 hasEarlier；历史里一段输出就是一条事件；0.2.12 之前写入的历史在升级时合并过，合并事件的 sequence 为该段末事件，所以 sequence 递增但不保证连续，分页游标由独立字段提供。`session.updated/deleted` 更新目录。
+- 协议 35：`ready.runtime` 是服务端的全局运行方式（`sdk | tui`，默认 `sdk`），变化时向所有连接发送 `runtime.state`。桌面客户端在 `device` 帧标记 `desktop: true`，可用 `runtime.set` 修改；浏览器和普通程序客户端不能修改。标记区分客户端类型，鉴权仍用原凭据与浏览器会话。
+- `message.send`、`run.continue`、`session.compact` 由服务端分流。TUI 可按需启动终端；`terminal.send` 仍校验终端 ID。`source: 'acp'` 标识编辑器，`source: 'schedule'` 标识定时提示；TUI 不接受浏览器或 ACP 发轮次。托管终端也不接受浏览器关闭。
+- 响应里的 `terminal.activity` 是终端状态，`terminal.delivery` 是**该请求**的回执：`pending`（待处理）、`written`（已写出、未确认接收）、`accepted`（有 hook 或原生用户消息）、`ended`（已结算，附 `outcome` 与该轮的 `throughSequence`）、`unknown` 或 `discarded`。按会话和原始 `requestId` 持久去重；`terminal.delivery.get` 用独立的请求 ID、以 `deliveryId` 查询最新回执。断线或重启不自动重发。确认写入历史的用户消息沿用原请求 ID。
+
 - `auth` 之后客户端紧接着发一帧 `device`，给出这台电脑的标识（客户端生成一次并保存）；名字取 `auth.deviceName`。`auth` 这一帧的形状各版本都要能读，版本不一致的客户端靠它得知服务端版本，所以新字段不加在它上面。没有发过 `device` 的连接可以查看，不能创建会话或发消息。服务端在 `ready` 之后、以及有设备上线、下线或执行通道就绪时，向所有连接发 `devices`：当前在线的设备列表，每项带 `ready`（命令能否到达它）；不在列表里的设备视为离线。
 - 比服务端新的客户端可以让它升级：登录被拒时 `version_mismatch` 给出服务端版本，客户端按 `PROTOCOL_HISTORY` 查出那一版的协议版本，另开一条连接以它登录，发 `service.update.check`，状态为 `available` 时发 `service.update.install`，跟着 `service.update` 的进度直到 `restarting`。0.2.4 起的服务端都这样应答，以后的版本要保持这几帧（`auth`、`ready`、`response`、`connection.error`、`service.update` 与这两条命令）的形状和含义；改 `PROTOCOL_VERSION` 时在 `PROTOCOL_HISTORY` 加上新版本，测试会核对。
 - 原生桌面 `auth.tunnel=true`，服务发送 `tunnel.offer`（本次连接的通道密钥）；主进程返回绑定 connection ID 的 `tunnel.credentials`（SSH identity / host key / 用户），服务实际探测后发送 `tunnel.ready`。主进程启动 sshd 后另开一条到同一地址的承载连接，首帧发 `tunnel.carrier`（连接 ID、通道密钥），此后这条连接上跑 HTTP/2，主进程一侧是 HTTP/2 服务端；服务端每收到一条 SSH 连接就开一个 CONNECT 流，目标固定为 `TUNNEL_TARGETS.ssh`。承载连接断了主进程就重连，不经控制连接协调。这些消息不进入 GUI 历史，所有秘密经加密且验证身份的控制连接传递。
@@ -22,8 +26,9 @@
 - `session.configure` 保存原生 `auto/default/plan/acceptEdits`、model / effort 偏好，新会话默认 auto，运行中不可更改；运行中 CLI 自己换了模式（Claude 进入计划模式、计划按所选模式批准）由 `native.mode` 报告，会话随之保存，`modeBeforePlan` 记下进入计划模式前的模式。`native.session` 分别回传请求 / 实际模式与 effort；`native.capabilities` 传原生模型目录、命名账号字段及命令名；`native.metrics` 只有会话自己的数据：当前上下文摘要与累计用量估算，不可用为 null。订阅额度属于账号，不在任何会话的事件里：服务端按登录持有一份，在 `ready.quota` 里交给新连接，此后每次变化都向所有连接发 `quota`，包括回复带来的、终端状态栏显示的、读取完成或失败、某个窗口到了重置时间、退出登录。`error` 说明最近一次读取为什么失败，保留的读数自带测量时间。客户端只按它显示额度，不必轮询；`quota.watch`（运行中每分钟读取一次额度）只决定服务端多久向上游读一次。`native.compact` 是实际压缩边界，不是代理摘要。
 - `native.context` 报告官方原生会话存储检查结果，不传输私有 JSONL 或将镜像作为模型输入。改名 / 删除先更新官方原生记录，失败保留代理镜像；禁止与运行并发管理。
 - `session.status` 无模型提示，读取原生公开控制状态。`native.metrics.errors.context` 说明上下文没能读取。`native.title` 只同步未被用户改名的自动标题；旧会话默认不自动覆盖。
-- `terminal.open/close` 为带 requestId 的操作，`terminal.opened/data/closed` 仅发所属连接；独立的 terminalId，摘要 `activeRun.surface=terminal` 表示互斥占用。默认终端是独立的原生会话；`terminal.open.continueSession` 让终端接续这个 session 的原生会话（`--resume`/`--session-id` 为 session ID），终端里每一轮结束时（CLI 的 Stop hook）和终端结束时，把新增的对话按图形运行的事件格式记入 session；这样的终端由 `run.status.activity`（`working`、`waiting`、`idle`）报告 CLI 在做什么，摘要的 `activeRun.activity` 同步。终端原始文本不存入 session.event。
-- `terminal.input/resize/ack` 无逐键请求响应；校验归属、terminalId 和大小。`ack.bytes` 是 ccdt 已写入终端的 UTF-8 字节数，控制 PTY 背压；不能超过服务尚未确认的输出。原始数据帧按 16384 个 UTF-16 code units 分片且不切开 surrogate pair。
+- `terminal.open` 附着已有终端或手动启动一个；`terminal.opened` 的可选 `managed: true` 表示服务端按需启动。`takeover: false` 拒绝抢占；带旧 `terminalId` 恢复时不重新启动或抢占，显式 `takeover: true` 才接管。快照、实时输出、分离和结束帧只给当时的查看者。每个终端接续原生会话；原始屏幕数据不存入会话历史。
+- `run.status` 与 `activeRun` 的 `surface: 'terminal'` 表示会话被终端占用；`activity` 表示工作、等待人工或空闲。`managedTerminal` 标识托管终端，`terminalWait` 说明等待原因，`terminalDraft` 给出待发 ID、预览和是否只能手动处理。`terminal.draft.discard` 校验终端和草稿 ID，只丢弃待发记录，不改动屏幕输入。
+- `terminal.input/resize/ack/detach` 不带请求 ID，只接受当前 owner 与正确的 terminalId。`detach` 仅分离查看者；`terminal.close` 才明确结束进程。无人附着时无需 ACK；有查看者时 `ack.bytes` 是已渲染 UTF-8 字节数。原始输出按最多 16384 UTF-16 code units 分帧、不切开代理对。
 
 ## 浏览器连接
 

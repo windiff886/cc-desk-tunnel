@@ -18,7 +18,7 @@ export * from './tasks.ts';
 export * from './pictures.ts';
 export * from './hosts.ts';
 
-export const PROTOCOL_VERSION = 34;
+export const PROTOCOL_VERSION = 35;
 // The release each protocol version began with, from 0.2.4 on: a client newer than its service signs in with
 // the service's number to have it upgrade (see the README). A new number adds its line here.
 export const PROTOCOL_HISTORY: Readonly<Record<string, number>> = {
@@ -47,6 +47,7 @@ export const PROTOCOL_HISTORY: Readonly<Record<string, number>> = {
   '0.3.25': 32,
   '0.3.26': 33,
   '0.3.28': 34,
+  '0.3.29': 35,
 };
 export const MAX_FRAME_BYTES = 256 * 1024;
 // The longest chat or terminal message in characters; keeps every control frame within MAX_FRAME_BYTES.
@@ -309,6 +310,34 @@ export const waitingSchema = z.enum(['approval', 'question', 'background']);
 // What the CLI of a terminal that continues its session is doing, as its hooks report it.
 export const terminalActivitySchema = z.enum(['working', 'waiting', 'idle']);
 export type TerminalActivity = z.infer<typeof terminalActivitySchema>;
+export const terminalWaitSchema = z.enum([
+  'permission',
+  'question',
+  'elicitation',
+  'readiness_timeout',
+  'unknown_screen',
+  'pending_draft',
+  'terminal_unready',
+  'outcome_unknown',
+  'runtime_switching',
+]);
+export type TerminalWait = z.infer<typeof terminalWaitSchema>;
+const terminalDraftSchema = z.object({
+  requestId: id,
+  preview: z.string(),
+  // Only a draft not yet written can be retried by the service.
+  manual: z.boolean(),
+});
+export const terminalDeliverySchema = z.object({
+  terminalId: id,
+  requestId: id,
+  stage: z.enum(['pending', 'written', 'accepted', 'ended', 'unknown', 'discarded']),
+  outcome: z.enum(['completed', 'interrupted', 'failed']).optional(),
+  throughSequence: z.number().int().nonnegative().optional(),
+  reason: terminalWaitSchema.optional(),
+});
+export type TerminalDelivery = z.infer<typeof terminalDeliverySchema>;
+
 export const terminalStatuses = new Set<RunStatus>(['completed', 'cancelled', 'failed']);
 export type RunStatus = z.infer<typeof runStatusSchema>;
 
@@ -340,6 +369,9 @@ export const eventPayloadSchema = z.discriminatedUnion('type', [
     surface: z.enum(['chat', 'terminal']).optional(),
     waiting: waitingSchema.optional(),
     activity: terminalActivitySchema.optional(),
+    terminalWait: terminalWaitSchema.optional(),
+    terminalDraft: terminalDraftSchema.optional(),
+    managedTerminal: z.boolean().optional(),
     // The computer whose ccdt shows the terminal, by its name.
     holder: z.string().optional(),
     reason: wordsSchema.optional(),
@@ -599,6 +631,9 @@ export const sessionSchema = z.object({
       surface: z.enum(['chat', 'terminal']).optional(),
       waiting: waitingSchema.optional(),
       activity: terminalActivitySchema.optional(),
+      terminalWait: terminalWaitSchema.optional(),
+      terminalDraft: terminalDraftSchema.optional(),
+      managedTerminal: z.boolean().optional(),
       holder: z.string().optional(),
     })
     .nullable(),
@@ -667,10 +702,14 @@ export type ServiceUpdate = z.infer<typeof serviceUpdateSchema>;
 const request = { requestId: id };
 // The request ID a frame carries, also one that is no valid command: what it asked is answered as failed by it.
 export const requestIdOf = (value: unknown) => z.object(request).safeParse(value).data?.requestId;
+export const runtimeModeSchema = z.enum(['sdk', 'tui']);
+export type RuntimeMode = z.infer<typeof runtimeModeSchema>;
+
 export const commandSchema = z.discriminatedUnion('type', [
   ...webCommandSchemas,
   ...pluginCommandSchemas,
   ...bgCommandSchemas,
+  z.object({ type: z.literal('runtime.set'), ...request, runtime: runtimeModeSchema }).strict(),
   z
     .object({
       type: z.literal('server.session.create'),
@@ -902,12 +941,31 @@ export const commandSchema = z.discriminatedUnion('type', [
       continueSession: z.boolean().optional(),
       // The terminal shown before the connection was lost: shown again, and none opened in its place once it ended.
       terminalId: id.optional(),
+      // A window that only wants to show it if no other connection is showing it. Omission keeps ccdt's takeover.
+      takeover: z.boolean().optional(),
       cols: z.number().int().min(20).max(400),
       rows: z.number().int().min(5).max(160),
     })
     .strict(),
   z
     .object({ type: z.literal('terminal.close'), ...request, sessionId: id, terminalId: id })
+    .strict(),
+  z
+    .object({
+      type: z.literal('terminal.delivery.get'),
+      ...request,
+      sessionId: id,
+      deliveryId: id,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('terminal.draft.discard'),
+      ...request,
+      sessionId: id,
+      terminalId: id,
+      deliveryId: id,
+    })
     .strict(),
   // A message for the CLI of the terminal holding the session, from a window that does not show it: entered there as a
   // person at it would, and sent.
@@ -918,6 +976,7 @@ export const commandSchema = z.discriminatedUnion('type', [
       sessionId: id,
       terminalId: id,
       text: z.string().trim().min(1).max(MESSAGE_LIMIT),
+      source: z.literal('acp').optional(),
     })
     .strict(),
   z
@@ -947,6 +1006,7 @@ export const commandSchema = z.discriminatedUnion('type', [
       sessionId: id,
       text: z.string().trim().min(1).max(MESSAGE_LIMIT),
       scenario: scenarioSchema.default('chat'),
+      source: z.enum(['acp', 'schedule']).optional(),
     })
     .strict(),
   z.object({ type: z.literal('run.cancel'), ...request, sessionId: id, runId: id }).strict(),
@@ -1005,6 +1065,7 @@ export const commandSchema = z.discriminatedUnion('type', [
 ]);
 export type Command = z.infer<typeof commandSchema>;
 export const terminalControlSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('terminal.detach'), sessionId: id, terminalId: id }).strict(),
   z
     .object({
       type: z.literal('terminal.input'),
@@ -1054,6 +1115,8 @@ export const deviceIdentitySchema = z
     id,
     platform: devicePlatformSchema.optional(),
     forwardConsent: z.literal(true).optional(),
+    // The GUI, as opposed to program clients using the same token-authenticated connection.
+    desktop: z.literal(true).optional(),
   })
   .strict();
 // The client is closing the connection on purpose. Without it a connection that ends is taken for a fault on
@@ -1184,6 +1247,7 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
     protocolVersion: z.literal(PROTOCOL_VERSION),
     connectionId: id,
     adapter: z.enum(['simulation', 'claude-code']),
+    runtime: runtimeModeSchema.default('sdk'),
     model: z.string().optional(),
     // The service's own release version, and where it stands against the published releases if it follows them.
     version: versionSchema,
@@ -1215,11 +1279,19 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
     // The plan quota the service holds; every change to it follows as `quota`.
     quota: accountQuotaSchema.optional(),
   }),
+  z.object({ type: z.literal('runtime.state'), runtime: runtimeModeSchema }),
   z.object({
     type: z.literal('response'),
     requestId: id,
     ok: z.boolean(),
     sessionId: id.optional(),
+    // Activity describes the terminal; the receipt describes just this request, even after reconnect.
+    terminal: z
+      .object({
+        activity: terminalActivitySchema.optional(),
+        delivery: terminalDeliverySchema.optional(),
+      })
+      .optional(),
     code: z.string().optional(),
     // A failure in English, for logs and clients from before phrases; `phrase` says it for the user.
     message: z.string().optional(),
@@ -1279,7 +1351,12 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
     // The oldest record the call log holds at all. The log is pruned, so a session older than this is counted from here.
     firstRecordAt: timestamp.nullable(),
   }),
-  z.object({ type: z.literal('terminal.opened'), sessionId: id, terminalId: id }),
+  z.object({
+    type: z.literal('terminal.opened'),
+    sessionId: id,
+    terminalId: id,
+    managed: z.boolean().optional(),
+  }),
   // The terminal is no longer shown here and goes on running: another connection shows it (`taken`, `by` it), or
   // this one left its output unacknowledged for 30 s (`stalled`) and may open it again.
   z.object({

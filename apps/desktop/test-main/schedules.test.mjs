@@ -1,26 +1,36 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { typeIntoTerminal } from '../src/schedules.ts';
+import { sendScheduledPrompt } from '../src/schedules.ts';
 
-// A scheduled message to a session open in a terminal of ccdt is typed there once the CLI is at rest at its prompt;
-// until then it waits for the next tick, and only another failure is one.
-test('a due message is typed into the terminal holding its session, once that is at rest', async () => {
-  const sent = [];
+test('scheduled sends ask the server to route once, and only an explicit defer can be retried', async () => {
+  const commands = [];
   const answer = (code) => async (command) => {
-    sent.push(command);
+    commands.push(command);
     if (code) throw Object.assign(new Error(code), { code });
   };
-  const run = { id: 'run-1', activity: 'idle' };
-  assert.equal(await typeIntoTerminal(answer(), 'session-1', run, '定时任务'), true);
-  assert.deepEqual(sent, [
-    { type: 'terminal.send', sessionId: 'session-1', terminalId: 'run-1', text: '定时任务' },
+  assert.equal(await sendScheduledPrompt(answer(), 'session-1', '定时任务'), true);
+  assert.deepEqual(commands, [
+    {
+      type: 'message.send',
+      source: 'schedule',
+      scenario: 'chat',
+      sessionId: 'session-1',
+      text: '定时任务',
+    },
   ]);
-  // At work or asking the user: not tried at all.
-  for (const activity of ['working', 'waiting'])
-    assert.equal(await typeIntoTerminal(answer(), 's', { id: 'r', activity }, 'x'), false);
-  assert.equal(sent.length, 1);
-  // Something typed, a menu up, a question just come, or the terminal gone: again on the next tick.
-  for (const code of ['terminal_unready', 'terminal_waiting', 'terminal_inactive'])
-    assert.equal(await typeIntoTerminal(answer(code), 's', run, 'x'), false, code);
-  await assert.rejects(typeIntoTerminal(answer('forbidden'), 's', run, 'x'), /forbidden/);
+  assert.equal(await sendScheduledPrompt(answer('schedule_deferred'), 'session-1', 'x'), false);
+  for (const code of [
+    'execution_offline',
+    'runtime_switching',
+    'terminal_waiting',
+    'terminal_unready',
+  ])
+    await assert.rejects(sendScheduledPrompt(answer(code), 'session-1', 'x'), { code });
+  assert.equal(commands.length, 6);
+  assert.ok(commands.every((command) => command.type === 'message.send'));
+});
+
+test('a scheduled TUI draft needs attention and is not retried as a busy turn', async () => {
+  const response = async () => ({ terminal: { delivery: { stage: 'pending' } } });
+  assert.equal(await sendScheduledPrompt(response, 'session-1', 'x'), 'awaiting_terminal');
 });

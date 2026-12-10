@@ -15,12 +15,19 @@ import { loginExpiryWarnings } from '../src/login-expiry.ts';
 import type { TerminalSpawner } from '../src/native-terminal.ts';
 import type { Session, TerminalActivity } from '@cc-desk-tunnel/protocol';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zhOf } from './fixtures/zh.ts';
+import { until } from './fixtures/wait.ts';
+import { terminalHooks } from '../src/terminal-transcript.ts';
 
-function fixture(screen?: { detached: () => void }, status?: (activity: TerminalActivity) => void) {
+function fixture(
+  screen?: { detached: () => void },
+  status?: (activity: TerminalActivity) => void,
+  attached = true,
+  cols = 80,
+) {
   let onData!: (text: string) => void, onExit!: (event: { exitCode: number }) => void;
   let paused = 0,
     resumed = 0,
@@ -58,7 +65,16 @@ function fixture(screen?: { detached: () => void }, status?: (activity: Terminal
   const terminal = new NativeTerminal(
     'claude',
     [],
-    { cwd: '.', cols: 80, rows: 24, env: {}, ...(screen ? { screen } : {}), status },
+    {
+      cwd: '.',
+      cols,
+      rows: 24,
+      env: {},
+      ...(screen ? { screen } : {}),
+      status,
+      attached,
+      ...(screen ? { report: () => {} } : {}),
+    },
     (text, bytes) => output.push({ text, bytes }),
     () => {},
     spawn,
@@ -159,6 +175,22 @@ test('a terminal that keeps running shows its current screen and title to a clie
   f.terminal.acknowledge(10 ** 6);
   assert.equal(f.terminal.outstanding, 0);
   assert.equal(detached, 0);
+  await f.terminal.close();
+});
+
+test('a canceled screen capture sends nothing, and overlapping attaches send only the latest snapshot', async () => {
+  const f = fixture({ detached() {} });
+  f.data('保留此屏');
+  const abandoned = f.terminal.attach(80, 24);
+  f.terminal.detach();
+  await abandoned;
+  assert.equal(f.output.length, 0);
+
+  const earlier = f.terminal.attach(90, 25);
+  const latest = f.terminal.attach(100, 30);
+  await Promise.all([earlier, latest]);
+  assert.equal(f.output.length, 1);
+  assert.ok(f.output[0]!.text.includes('保留此屏'));
   await f.terminal.close();
 });
 
@@ -476,23 +508,205 @@ test('a terminal that ends says the native session is on record, in the page a c
   assert.equal(nativeContext(session.id, undefined).persisted, false);
 });
 
-// As tried against CLI 2.1.321: a line written whole shows and is sent as one typed; several lines go in as a terminal
-// pastes them, which the CLI shows as it shows text pasted; Enter comes after, by itself.
-test("a window's message is entered in the CLI as typed or pasted, then sent", async () => {
-  const f = fixture();
-  await f.terminal.submit('看一下 README');
-  await f.terminal.submit('第一行\r\n第二行\x1b[201~\x07');
-  await f.terminal.submit('长'.repeat(201));
-  assert.deepEqual(f.input, [
-    '看一下 README',
-    '\r',
-    '\x1b[200~第一行\n第二行[201~\x1b[201~',
-    '\r',
-    `\x1b[200~${'长'.repeat(201)}\x1b[201~`,
-    '\r',
-  ]);
+const guard = '\x1b]7501;state=idle:app=claude-code\x07';
+const classicMode = '  ⏸ manual mode on';
+const effort = '○ low · /effort';
+const rightAt120 = (left: string, right: string) => left.padEnd(120 - right.length) + right;
+const classicIdle = rightAt120(`${classicMode} · ? for shortcuts · ← for agents`, effort);
+function drawInput(text: string, footer = classicMode, cols = 80) {
+  const rows = text.split('\n');
+  const col = [...rows.at(-1)!].reduce((n, c) => n + (/[^\x00-\xff]/.test(c) ? 2 : 1), 3);
+  const rule = '─'.repeat(cols);
+  return `\x1b[2J\x1b[H\x1b[?2004h${rule}\r\n❯\u00a0${rows.join('\r\n  ')}\r\n${rule}\r\n${footer}\x1b[${rows.length + 1};${col}H`;
+}
+const safeTerminal = (cols?: number) => fixture({ detached() {} }, undefined, false, cols);
+
+test('classic 2.1.341 accepts shortcut hints disappearing and the multiline editor hint', async () => {
+  for (const [text, hint] of [
+    ['ccdt-case-startup', effort],
+    ['first line\n第二行', 'ctrl+g to edit in VS Code'],
+  ] as const) {
+    const f = safeTerminal(120);
+    f.data(guard + drawInput('', classicIdle, 120));
+    assert.equal(await f.terminal.ready(), true);
+    assert.equal(
+      await f.terminal.deliver(
+        text,
+        () => true,
+        () => {
+          f.data(drawInput(text, rightAt120(classicMode, hint), 120));
+        },
+      ),
+      'written',
+    );
+    assert.deepEqual(f.input, [`\x1b[200~${text}\x1b[201~`, '\r']);
+    await f.terminal.close();
+  }
+});
+
+test('delivery needs main idle OSC, exact echo and cursor; bracketed paste preserves Unicode and newlines', async () => {
+  const f = safeTerminal();
+  f.data(drawInput(''));
+  assert.equal(await f.terminal.deliver('hello', () => true), 'unready');
+  f.data(guard.slice(0, 3));
+  f.data(guard.slice(3) + drawInput(''));
+  const text = '第一行\n  第二行';
+  const classic321 = '\r\n  ⏵⏵ auto mode on (shift+tab to cycle)';
+  f.data(drawInput('', classic321));
+  const done = f.terminal.deliver(
+    '第一行\r\n  第二行\x07',
+    () => true,
+    () => f.data(drawInput(text, classic321)),
+  );
+  assert.equal(await done, 'written');
+  assert.deepEqual(f.input, [`\x1b[200~${text}\x1b[201~`, '\r']);
+  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.output.length, 0);
   await f.terminal.close();
 });
+
+test('exact paste echo cannot authorize Enter with an unclassified or changed footer', async () => {
+  for (const footer of [
+    '  ❯ /model    Switch model (currently Opus 5.5)',
+    `${classicMode}\r\n\x1b[2m  ❯ @fixture.txt\x1b[22m`,
+    `${classicMode}    Enter to confirm`,
+    '  ⏸ plan mode on',
+    '\r\n' + classicMode,
+    '',
+  ]) {
+    const f = safeTerminal(120);
+    f.data(guard + drawInput('', classicIdle, 120));
+    assert.equal(
+      await f.terminal.deliver(
+        '@fixture',
+        () => true,
+        () => {
+          f.data(drawInput('@fixture', footer, 120));
+        },
+      ),
+      'pasted',
+      JSON.stringify(footer),
+    );
+    assert.deepEqual(f.input, ['\x1b[200~@fixture\x1b[201~']);
+    await f.terminal.close();
+  }
+});
+
+test('alternate-screen prompts and pre-existing suggestions need a human before any paste', async () => {
+  const f = safeTerminal(120);
+  f.data(guard + '\x1b[?1049h' + drawInput('', classicIdle, 120));
+  assert.equal(await f.terminal.ready(), false);
+  assert.equal(await f.terminal.deliver('not in fullscreen', () => true), 'unready');
+  f.data('\x1b[?1049l' + drawInput('', `${classicMode}\r\n  ❯ @fixture.txt`, 120));
+  assert.equal(await f.terminal.deliver('not in a menu', () => true), 'unready');
+  assert.deepEqual(f.input, []);
+  await f.terminal.close();
+});
+
+test('delivery withholds Enter for a modal, an inexact echo, or a held viewer key', async () => {
+  for (const change of ['modal', 'inexact', 'viewer', 'osc'] as const) {
+    const f = safeTerminal();
+    f.data(guard + drawInput(''));
+    const status = await f.terminal.deliver(
+      'keep this',
+      () => true,
+      () => {
+        f.data(drawInput(change === 'inexact' ? 'keep' : 'keep this'));
+        if (change === 'modal') f.data('\x1b[HDo you trust this workspace?');
+        if (change === 'osc') f.data('\x1b]7501;app=claude-code:state=blocked:kind=permission\x07');
+        if (change === 'viewer') assert.equal(f.terminal.input('\r'), false);
+      },
+    );
+    assert.equal(status, 'pasted', change);
+    assert.deepEqual(f.input, ['\x1b[200~keep this\x1b[201~'], change);
+    await f.terminal.close();
+  }
+});
+
+test('an unattached terminal renders without ACKs and attaches a snapshot without spawning anew', async () => {
+  const f = safeTerminal();
+  f.data('x'.repeat(160_000) + '\r\nLatest output');
+  await delay(25);
+  assert.equal(f.terminal.outstanding, 0);
+  assert.equal(f.counts().paused, 0);
+  await f.terminal.attach(80, 24);
+  assert.match(f.output.map((frame) => frame.text).join(''), /Latest output/);
+  f.terminal.detach();
+  assert.equal(f.terminal.live, true);
+  assert.equal(f.terminal.outstanding, 0);
+  await f.terminal.close();
+});
+
+test(
+  'real fixture PTY needs human input on trust, pastes only at a prompt, and imports hook evidence without a viewer',
+  {
+    skip: process.platform === 'win32',
+  },
+  async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'ccdt-tui-pty-'));
+    const cwd = join(directory, 'project');
+    const settings = join(directory, 'terminals', 'fixture.json');
+    mkdirSync(join(directory, 'terminals'));
+    mkdirSync(cwd);
+    writeFileSync(join(directory, 'terminal-mode'), 'trust');
+    const frames: string[] = [];
+    const terminal = new NativeTerminal(
+      process.execPath,
+      [
+        new URL('./fixtures/runtime-cli.mjs', import.meta.url).pathname,
+        '--session-id',
+        randomUUID(),
+        '--settings',
+        settings,
+      ],
+      {
+        cwd,
+        cols: 80,
+        rows: 24,
+        attached: false,
+        report: () => {},
+        screen: { detached() {} },
+        env: {
+          PATH: process.env.PATH!,
+          HOME: directory,
+          CLAUDE_CONFIG_DIR: join(directory, 'config'),
+        },
+      },
+      (text) => frames.push(text),
+      () => {},
+    );
+    t.after(async () => {
+      await terminal.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    await until(() => terminal.idleReported, 'fixture startup OSC');
+    assert.equal(await terminal.deliver('not onto trust', () => true), 'unready');
+    assert.equal(terminal.outstanding, 0);
+    await terminal.attach(80, 24);
+    assert.match(frames.join(''), /Trust this workspace/);
+    terminal.input('y'); // Harness operator, not product delivery code.
+    terminal.detach();
+    await until(() => terminal.ready(), 'empty prompt after human clears trust');
+    assert.equal(await terminal.deliver('fixture round', () => true), 'written');
+    const hooks = settings.replace(/\.json$/, '.hooks');
+    await until(
+      () => terminalHooks(hooks).hooks.some((hook) => hook.hook_event_name === 'Stop'),
+      'fixture Stop',
+    );
+    assert.deepEqual(
+      terminalHooks(hooks).hooks.map((hook) => hook.hook_event_name),
+      ['SessionStart', 'UserPromptSubmit', 'Stop'],
+    );
+    await until(
+      () => terminal.ready(),
+      'the fixture has written the answer and redrawn the prompt',
+    );
+    assert.equal(await terminal.deliver('ambush', () => true), 'pasted');
+    assert.equal(readFileSync(join(directory, 'terminal.log'), 'utf8'), 'fixture round\n');
+    assert.doesNotMatch(readFileSync(join(directory, 'terminal-trace.log'), 'utf8'), /ENTER_ON/);
+    assert.equal(terminal.outstanding, 0);
+  },
+);
 
 // As CLI 2.1.321 draws them: its prompt between two rules, empty, with a dimmed hint, or with something typed; the
 // model picker, the history search and the shell's ! in its place; the transcript under a dimmed rule.
