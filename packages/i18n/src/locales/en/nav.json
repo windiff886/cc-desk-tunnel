@@ -94,7 +94,8 @@
     "disconnected": "Connection lost",
     "scheduleNotSent": "Scheduled task not sent",
     "scheduleOutcome": "{{name}}: {{text}}",
-    "mute": "Mute this session"
+    "mute": "Mute this session",
+    "terminalDraft": "A message has not reached the terminal yet"
   },
   "bar": {
     "account": "Account · {{name}}",

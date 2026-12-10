@@ -79,7 +79,8 @@
     "unready": "The terminal is not at an empty prompt (a menu is open, or something is typed), so it was not sent.",
     "endedOrNotOwner": "The terminal has ended or belongs to another connection.",
     "busy": "End this session’s run or session changes before opening a terminal.",
-    "startFailed": "The terminal failed to start. Check the Linux PTY component and the CLI."
+    "startFailed": "The terminal failed to start. Check the Linux PTY component and the CLI.",
+    "restarting": "The terminal is restarting with the new settings. Send again shortly."
   },
   "queue": {
     "tuiBusy": "Claude Code TUI cannot send a queued item into a running turn. It will wait in the queue.",

@@ -904,9 +904,11 @@ export class SessionStore {
     permissionMode: PermissionMode,
     model?: string | null,
     effort?: Effort | null,
+    // The run is a terminal the service started, idle: it is restarted with the new settings.
+    restartable = false,
   ) {
     const { session } = this.get(sessionId);
-    if (session.activeRun)
+    if (session.activeRun && !restartable)
       throw new DomainError('run_active', phrase('service:session.modeRunActive'));
     setMode(session, permissionMode);
     if (model !== undefined) session.model = model;

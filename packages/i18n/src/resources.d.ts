@@ -2920,6 +2920,7 @@ export type Resources = {
       scheduleNotSent: '定时任务未发出';
       scheduleOutcome: '{{name}}：{{text}}';
       mute: '此会话免打扰';
+      terminalDraft: '消息还没发进终端';
     };
     bar: {
       account: '账号 · {{name}}';
@@ -3179,6 +3180,7 @@ export type Resources = {
       endedOrNotOwner: '终端已结束或属于另一连接。';
       busy: '请先结束这个会话的运行或会话管理，再打开终端。';
       startFailed: '终端启动失败，请检查 Linux PTY 组件与 CLI。';
+      restarting: '终端正在按新的设置重启，请稍后再发。';
     };
     queue: {
       tuiBusy: 'Claude Code TUI 运行中不能插入排队项，该项会继续等待。';
@@ -6697,6 +6699,7 @@ export type Messages = {
   'nav:notice.scheduleNotSent': Record<string, never>;
   'nav:notice.scheduleOutcome': { name: Value; text: Value };
   'nav:notice.mute': Record<string, never>;
+  'nav:notice.terminalDraft': Record<string, never>;
   'nav:bar.account': { name: Value };
   'nav:bar.signIn': Record<string, never>;
   'nav:bar.accountQuota': Record<string, never>;
@@ -6904,6 +6907,7 @@ export type Messages = {
   'service:terminal.endedOrNotOwner': Record<string, never>;
   'service:terminal.busy': Record<string, never>;
   'service:terminal.startFailed': Record<string, never>;
+  'service:terminal.restarting': Record<string, never>;
   'service:queue.tuiBusy': Record<string, never>;
   'service:queue.dispatching': Record<string, never>;
   'service:queue.full': Record<string, never>;

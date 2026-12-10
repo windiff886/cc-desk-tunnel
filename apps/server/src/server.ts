@@ -248,6 +248,9 @@ type Terminal = {
   sessionId: string;
   managed: boolean;
   retiring?: boolean;
+  // The session's permission mode, model or effort changed since it started: it is closed once idle, and the
+  // next turn starts a terminal with them, resuming the session.
+  restarting?: boolean;
   reclaiming?: boolean;
   starting?: Promise<void>;
   delivery?: Delivery;
@@ -2101,7 +2104,10 @@ export function createProxyServer(options: ServerOptions) {
     if (terminal && !terminal.managed) return 'terminal';
     if (queues.dispatching(session.id)) return 'busy';
     if (terminal)
-      return runtime === 'tui' && !terminal.retiring && reclaimable(terminal, false)
+      return runtime === 'tui' &&
+        !terminal.retiring &&
+        !terminal.restarting &&
+        reclaimable(terminal, false)
         ? 'idle'
         : 'busy';
     // In SDK, background work keeps the run alive and owns the next turn.
@@ -2282,14 +2288,21 @@ export function createProxyServer(options: ServerOptions) {
         showTerminal(terminal, 'idle');
       }
       // Attaching a viewer does not stop the managed queue.
-      if (runtime === 'tui' && !terminal.retiring && advanceQueue(terminal.sessionId)) return;
-      if (!reclaimable(terminal, !terminal.retiring)) {
+      if (
+        runtime === 'tui' &&
+        !terminal.retiring &&
+        !terminal.restarting &&
+        advanceQueue(terminal.sessionId)
+      )
+        return;
+      if (!reclaimable(terminal, !terminal.retiring && !terminal.restarting)) {
         terminal.idleSince = undefined;
         return;
       }
       terminal.idleSince ??= Date.now();
       if (
         terminal.retiring ||
+        terminal.restarting ||
         Date.now() - terminal.idleSince >= (options.terminalIdleMs ?? TERMINAL_IDLE_MS)
       ) {
         terminal.reclaiming = true;
@@ -2318,6 +2331,19 @@ export function createProxyServer(options: ServerOptions) {
     queued: boolean,
   ): Promise<TurnReceipt> {
     const tui = runtime === 'tui';
+    if (terminal?.restarting && !terminal.retiring) {
+      // Nothing goes to it under the old settings. Idle, it closes at once; at work, the turn waits.
+      if (terminal.delivery || terminal.continued.activity !== 'idle')
+        throw new DomainError('terminal_restarting', phrase('service:terminal.restarting'));
+      const until = Date.now() + (options.terminalReadyMs ?? TERMINAL_READY_MS);
+      while (terminals.get(session.id) === terminal && Date.now() < until) {
+        track(maintainTerminal(terminal).catch(() => {}));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      if (terminals.get(session.id) === terminal)
+        throw new DomainError('terminal_restarting', phrase('service:terminal.restarting'));
+      terminal = undefined;
+    }
     if (terminal?.retiring)
       throw new DomainError('runtime_switching', phrase('service:runtime.switching'));
     if (command.type === 'terminal.send' && terminal?.id !== command.terminalId)
@@ -3217,26 +3243,44 @@ export function createProxyServer(options: ServerOptions) {
         controlRun(peer, command);
         return command.sessionId;
     }
+    const held = terminals.get(command.sessionId);
     if (
-      terminals.has(command.sessionId) &&
-      !(
-        command.type === 'session.fork' &&
-        terminals.get(command.sessionId)!.continued.activity === 'idle'
-      )
+      held &&
+      !(command.type === 'session.fork' && held.continued.activity === 'idle') &&
+      // The service's own terminal is restarted with new settings (see session.configure).
+      !(command.type === 'session.configure' && held.managed)
     )
       throw new DomainError('native_busy', phrase('service:session.inCcdt'));
     switch (command.type) {
-      case 'session.configure':
-        broadcast({
-          type: 'session.updated',
-          session: store.configure(
-            command.sessionId,
-            command.permissionMode,
-            command.model,
-            command.effort,
-          ),
-        });
+      case 'session.configure': {
+        // A CLI takes these when it starts. Its own terminal goes on as the user left it; one the
+        // service started is restarted with them, never handed a turn under the old ones.
+        const terminal = terminals.get(command.sessionId);
+        const restartable =
+          !!terminal?.managed &&
+          !terminal.retiring &&
+          !terminal.delivery &&
+          terminal.continued.activity === 'idle';
+        const before = { ...session };
+        const updated = store.configure(
+          command.sessionId,
+          command.permissionMode,
+          command.model,
+          command.effort,
+          restartable,
+        );
+        if (
+          terminal?.managed &&
+          (before.permissionMode !== updated.permissionMode ||
+            before.model !== updated.model ||
+            before.effort !== updated.effort)
+        ) {
+          terminal.restarting = true;
+          track(maintainTerminal(terminal).catch(() => {}));
+        }
+        broadcast({ type: 'session.updated', session: updated });
         break;
+      }
       case 'session.move': {
         const device = destination(peer, command);
         if (session.activeRun && session.device?.id !== device.id)

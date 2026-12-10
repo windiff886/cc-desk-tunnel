@@ -240,9 +240,9 @@ export default function NativeTerminal({
           </header>
           {expanded && link.error && <p role="alert">{link.error}</p>}
           {expanded && draft && (
-            <div role="status">
+            <div className="terminal-draft" role="status">
               {run?.terminalWait !== 'runtime_switching' && (
-                <p>
+                <p className="terminal-draft-note">
                   {t(
                     draft.manual
                       ? 'session:terminal.panel.manualDraft'
@@ -250,7 +250,7 @@ export default function NativeTerminal({
                   )}
                 </p>
               )}
-              <p>{draft.preview}</p>
+              <p className="terminal-draft-text">{draft.preview}</p>
               <button
                 className="button secondary"
                 type="button"

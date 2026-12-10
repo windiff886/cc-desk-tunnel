@@ -165,7 +165,10 @@ function submit() {
   }
   answer();
 }
-appendFileSync(trace, `START ${sessionId} ${args[0]}\n`);
+appendFileSync(
+  trace,
+  `START ${sessionId} ${args[0]} mode=${args[args.indexOf('--permission-mode') + 1]}\n`,
+);
 out('\x1b[?2004h');
 if (screen === 'prompt') hook('SessionStart');
 if (start === 'slow') setTimeout(() => free(), 100);

@@ -1962,6 +1962,50 @@ test(
 );
 
 test(
+  'a settings change restarts the idle managed terminal, and the next turn starts one with them',
+  onPty,
+  async (t) => {
+    const { desktop, mode, make, send, run, stage, log } = await tuiFixture(t);
+    await mode('tui');
+    const sessionId = await make();
+    const first = randomUUID();
+    const sent = await send(desktop, sessionId, 'one', first);
+    assert.ok(sent.type === 'response' && sent.ok);
+    assert.equal((await stage(desktop, sessionId, first, 'ended')).outcome, 'completed');
+    await until(() => run(sessionId)?.activity === 'idle', 'an idle terminal');
+    const changed = await desktop.request({
+      type: 'session.configure',
+      sessionId,
+      permissionMode: 'acceptEdits',
+    });
+    assert.ok(changed.type === 'response' && changed.ok, JSON.stringify(changed));
+    const second = randomUUID();
+    const response = await send(desktop, sessionId, 'two', second);
+    assert.ok(response.type === 'response' && response.ok, JSON.stringify(response));
+    assert.equal((await stage(desktop, sessionId, second, 'ended')).outcome, 'completed');
+    const starts = log('terminal-trace.log').match(/^START .*$/gm) ?? [];
+    assert.equal(starts.length, 2);
+    // The same session, resumed under the new mode.
+    assert.match(starts[0]!, /--session-id mode=(?!acceptEdits)/);
+    assert.match(starts[1]!, /--resume mode=acceptEdits$/);
+
+    // At work, the terminal keeps its settings and the change is refused.
+    const held = await send(desktop, sessionId, 'hold', randomUUID());
+    assert.ok(held.type === 'response' && held.ok, JSON.stringify(held));
+    const refused = await desktop.request({
+      type: 'session.configure',
+      sessionId,
+      permissionMode: 'plan',
+    });
+    assert.ok(
+      refused.type === 'response' && refused.code === 'run_active',
+      JSON.stringify(refused),
+    );
+    assert.equal(log('terminal-trace.log').match(/^START /gm)?.length, 2);
+  },
+);
+
+test(
   'TUI starts on demand without a viewer, imports the late tail, and attaches only one PTY',
   onPty,
   async (t) => {

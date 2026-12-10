@@ -265,16 +265,33 @@ export function useNotifications(client: ProxyClient, viewing: () => string | nu
       client.onNotice(({ sessionId, kind }) => {
         const session = client.state.sessions.find((item) => item.id === sessionId);
         if (!session) return;
-        push(
-          kind === 'waiting'
-            ? {
-                kind: 'approval',
-                title: t('nav:notice.terminalWaiting'),
-                body: session.title,
-                sessionId,
-              }
-            : { kind: 'done', title: t('nav:notice.taskDone'), body: session.title, sessionId },
-        );
+        if (kind !== 'waiting')
+          return push({
+            kind: 'done',
+            title: t('nav:notice.taskDone'),
+            body: session.title,
+            sessionId,
+          });
+        // What the terminal waits for, where the service says: a choice in it, or a message not sent yet.
+        const reason = session.activeRun?.terminalWait;
+        const asked = reason === 'question' || reason === 'elicitation';
+        push({
+          kind: asked ? 'question' : 'approval',
+          title: t(
+            reason === 'permission'
+              ? 'nav:notice.approval'
+              : asked
+                ? 'nav:notice.question'
+                : reason && reason !== 'runtime_switching'
+                  ? 'nav:notice.terminalDraft'
+                  : 'nav:notice.terminalWaiting',
+          ),
+          body:
+            reason && reason !== 'permission' && !asked
+              ? `${session.title} · ${t(`session:terminal.panel.${reason}`)}`
+              : session.title,
+          sessionId,
+        });
       }),
     [client, push],
   );

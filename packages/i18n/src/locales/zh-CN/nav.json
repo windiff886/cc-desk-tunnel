@@ -92,7 +92,8 @@
     "disconnected": "连接中断",
     "scheduleNotSent": "定时任务未发出",
     "scheduleOutcome": "{{name}}：{{text}}",
-    "mute": "此会话免打扰"
+    "mute": "此会话免打扰",
+    "terminalDraft": "消息还没发进终端"
   },
   "bar": {
     "account": "账号 · {{name}}",

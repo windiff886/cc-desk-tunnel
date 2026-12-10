@@ -160,7 +160,10 @@
 ### 阶段 3：进行中（2026-12-10，Claude 自己做，Codex 额度用完）
 
 - 已完成：侧栏左上角的 CC Desk Tunnel 变成运行方式开关（`apps/desktop/src/Sidebar.tsx`），下面一行写当前去向，点开菜单选“Claude Code 终端”或“Agent SDK”；离线模拟里 TUI 一项禁用并说明原因；浏览器里的服务端页面只显示不切换。服务端带 Claude Code 时默认 TUI（`main.ts` 设 `defaultRuntime`，`readRuntime` 用它作缺省；保存过的选择优先），没有原生适配器时一律 SDK。测试：`runtime.test.ts`、`server.test.ts` 新增默认值用例，`apps/desktop/test/runtime-switch.spec.ts` 用模拟服务验证开关和截图（`.local/screenshots/运行方式/`）。
-- 待做：草稿与重试界面打磨、需要人决定时的通知、模型/effort/权限改动对托管终端的生效策略、多窗口与输入法、在服务端用 2.1.340 跑实验、真人在桌面客户端实测。
+- 2.1.340（服务端实际用的版本，从服务端复制二进制到笔记本）用同一实验全部通过；报告 `.local/tui-2.1.340-both.json`。
+- 设置生效：托管终端空闲且没有待发消息时，`session.configure` 放行（`store.configure` 的 `restartable`，`server.ts` 命令入口不再按“开在 ccdt 终端”拒绝），终端标 `restarting`，空闲即关闭（不等查看者），队列不往它派发；之后的新一轮在它关闭后用新设置 `--resume` 开新终端。终端在工作或有待发消息时仍返回 `run_active`。桌面端在这种状态下不再禁用权限、模型、effort 控件。测试 `a settings change restarts the idle managed terminal…`。
+- 通知：终端等待时按 `terminalWait` 区分标题（审批、提问、消息还没发进终端），正文带原因。待发消息框加了样式（`.terminal-draft`）。
+- 待做：多窗口与输入法核对、真人在桌面客户端实测（需先部署 0.3.30 的服务端和客户端）。
 
 ### 下一步：真人实测（用户在笔记本前操作）
 1. 启动本地真实服务端（在 CC Desk Tunnel 会话里直接运行 `services run`，不经 ssh）：

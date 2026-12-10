@@ -639,8 +639,18 @@ export function App({
   const anyChat = state.sessions.some(
     (session) => session.activeRun && session.activeRun.surface !== 'terminal',
   );
-  const controlsDisabled =
-    !connected || busy || refreshing || !!selected?.activeRun || !!history?.loading;
+  // A terminal the service started for the session, idle and with nothing waiting to be sent, is restarted
+  // with new settings; any other run keeps them as they are until it ends.
+  const selectedRun = selected?.activeRun;
+  const settingsLocked =
+    !!selectedRun &&
+    !(
+      selectedRun.surface === 'terminal' &&
+      selectedRun.managedTerminal &&
+      selectedRun.activity === 'idle' &&
+      !selectedRun.terminalDraft
+    );
+  const controlsDisabled = !connected || busy || refreshing || settingsLocked || !!history?.loading;
   // A run is that of the computer its session is on, whichever window of whichever computer started it; any
   // of them answers and stops it while that computer can be reached.
   const ownsRun = !!selected?.activeRun && (!away || remote);
@@ -2139,7 +2149,7 @@ export function App({
         place.page === 'chat' &&
         connected &&
         !busy &&
-        !selected.activeRun &&
+        !settingsLocked &&
         (() => void configure({ permissionMode: nextMode(selected.permissionMode) })),
       // The composer handles this before Enter or the command menu can take the key.
       queueSend: false,
