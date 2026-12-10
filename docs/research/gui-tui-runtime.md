@@ -163,7 +163,30 @@
 - 2.1.340（服务端实际用的版本，从服务端复制二进制到笔记本）用同一实验全部通过；报告 `.local/tui-2.1.340-both.json`。
 - 设置生效：托管终端空闲且没有待发消息时，`session.configure` 放行（`store.configure` 的 `restartable`，`server.ts` 命令入口不再按“开在 ccdt 终端”拒绝），终端标 `restarting`，空闲即关闭（不等查看者），队列不往它派发；之后的新一轮在它关闭后用新设置 `--resume` 开新终端。终端在工作或有待发消息时仍返回 `run_active`。桌面端在这种状态下不再禁用权限、模型、effort 控件。测试 `a settings change restarts the idle managed terminal…`。
 - 通知：终端等待时按 `terminalWait` 区分标题（审批、提问、消息还没发进终端），正文带原因。待发消息框加了样式（`.terminal-draft`）。
-- 待做：多窗口与输入法核对、真人在桌面客户端实测（需先部署 0.3.30 的服务端和客户端）。
+- 多窗口与输入法已按代码核对：运行方式切换广播到所有窗口；TUI 下输入框的内容整条以括号粘贴送进终端，中文输入法不受影响；终端面板里直接打字走 xterm 的输入法组合。
+- `ccdt` 本地打字已合进本分支（`4d4171d`），并适配投递回执（`ffe7a70`）：服务端回 `pending`（暂存）或 `unknown`（可能已写入）时，本机清掉草稿、不重发，在输入框下说明。
+
+### 部署与实测（2026-12-10 晚）
+
+- 服务端：Claude 在服务里受 Landlock 限制，写不了 `/data/program`，笔记本也没有到 AWS 主机的 SSH，所以只能由用户在主机上升级。做法：笔记本上 `node scripts/package-server.mjs .local/release/cc-desk-tunnel-server-0.3.30.tar.gz` 打包，复制到服务端数据目录的 `home/` 下，用户在主机上运行 `sudo cc-desk-tunnel backup`，再运行 `sudo cc-desk-tunnel upgrade --from <数据目录>/home/cc-desk-tunnel-server-0.3.30.tar.gz`。已完成：健康检查报 0.3.30、协议 36、`claude-code`；`service.env` 里的 `CLAUDE_PATH`（2.1.340）照常生效；没有 `runtime.json`，所以默认 TUI。
+- 笔记本：`.deb` 用 `npm run package:linux` 构建。本地构建缺项目主页，需临时在配置里加 `extraMetadata.homepage`，这一改动没有提交。产物在 `artifacts/linux/CC-Desk-Tunnel-0.3.30-linux-amd64.deb`，用户已安装。`~/.bashrc` 的 `ccdt` 别名指向本工作区；`ccdt-old` 是 0.3.28 版（`~/Code/cc-desk-tunnel-input`）。
+- 实测：用户在桌面客户端发消息，确认处理它的是服务端 PTY 里的交互式 CLI：入口为 `cli`，运行在 `pts/0`，启动命令是 `claude --resume <id> --permission-mode auto`。
+- 注意：服务端仍跟踪上游发布（`PROXY_RELEASE_REPO` 默认值）。上游以后出 0.3.31 等更高版本时，客户端会提示升级，点了会被原版覆盖；要先把上游合进本分支。
+
+### 用户反馈与下一步：TUI 下在图形界面审批（未开始，等新会话讨论）
+
+- 用户觉得图形界面里弹出终端很突兀。现在 TUI 下需要人决定的事都只画在 CLI 自己的画面里，所以客户端展开真实终端，让用户亲手操作：审批、提问、表单、目录信任、消息没送进去、认不出的画面，以及用户主动用 `/model`、`/config`、Esc 等。
+- 实验（2.1.340，隔离环境；脚本是 `tui-delivery.mjs` 的临时副本，在用户的 `settings.json` 里加 `PermissionRequest` 命令钩子；钩子用 `scripts/experiments/permission-hook-decide.mjs`，参数是模式和延迟毫秒）：
+  - 钩子输出 `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}`：工具直接执行，不出审批框，屏幕显示“Allowed by PermissionRequest hook”。
+  - `behavior: "deny"` 加 `message`：工具被拒，Claude 收到这条理由。
+  - 钩子还在等时，CLI **同时**画出自己的审批框，两者并存。
+  - 审批框已显示时，钩子晚 6 秒返回 allow：框自动消失，工具执行，这一轮正常结束。
+- 设计方向（用户暂不开工）：
+  - 服务端给托管终端挂一个阻塞的决策钩子（超时设长），把审批转成和 SDK 一样的审批卡片；用户点了以后，服务端把决定交给钩子；终端里的审批框留作兜底，哪边先答都可以。
+  - 终端那边先答掉时，撤回客户端上的卡片。需要审批时不再自动展开终端。
+  - 提问（`AskUserQuestion`）、表单、目录信任仍要弹终端，另想办法。
+  - **安全**：决定只能由服务端交给钩子，不能经过 CLI 和它的工具能写的文件，否则 Claude 能伪造“允许”，自己批准自己；应让钩子连服务端的本地通道等待答复。
+- 用户另问 Claude Desktop 能否像 Claude Code 一样转发：Claude Desktop 是闭源图形应用，没有供外部程序启动、接管输入输出的接口，没法同样转发。接近的做法是把本服务的部分能力做成 MCP 给它用，或者编辑器走 `ccdt acp`。用户若想继续，需要先说清“转发”具体指什么。
 
 ### 下一步：真人实测（用户在笔记本前操作）
 1. 启动本地真实服务端（在 CC Desk Tunnel 会话里直接运行 `services run`，不经 ssh）：
