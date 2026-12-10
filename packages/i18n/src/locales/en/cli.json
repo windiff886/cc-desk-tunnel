@@ -241,7 +241,9 @@
     }
   },
   "localInput": {
-    "tooLong": "The draft is over {{count}} characters. Shorten it before sending."
+    "tooLong": "The draft is over {{count}} characters. Shorten it before sending.",
+    "pending": "The terminal is not ready; the service holds the message and sends it once it is.",
+    "unknown": "The terminal did not confirm this message and the service will not resend it. Check the terminal."
   },
   "sessions": {
     "device": " ({{name}})",

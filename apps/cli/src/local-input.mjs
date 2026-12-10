@@ -57,11 +57,13 @@ export function localEditor(output, size, forward, submit) {
     }
   };
   const draw = () => {
-    const where = draft && prompt();
+    // A notice after a send outlives its draft: it is shown under an empty prompt line.
+    const shown = draft ?? (notice ? { text: '', at: 0 } : undefined);
+    const where = shown && prompt();
     if (!where) return unpaint();
     const { row, col } = where;
     const { rows, cols } = screen.terminal;
-    const { lines, cursor } = layout(draft.text, cols - col - 1, draft.at, col);
+    const { lines, cursor } = layout(shown.text, cols - col - 1, shown.at, col);
     const room = rows - row;
     const alert = notice ? layout(plain(notice), cols - col - 1).lines.slice(0, room - 1) : [];
     const height = room - alert.length;
@@ -109,8 +111,10 @@ export function localEditor(output, size, forward, submit) {
     }
     sending = true;
     let failure;
+    let note;
     try {
-      await submit(text);
+      // What the service took is not sent again from here; it may say it has not reached the CLI yet.
+      note = (await submit(text))?.notice;
       if (!closed) draft = undefined;
     } catch (error) {
       failure = failureText(error);
@@ -121,6 +125,7 @@ export function localEditor(output, size, forward, submit) {
     // draft; on refusal they edit the original. An Enter in the queue still goes through terminal.send.
     for (const key of queued.splice(0)) edit(key);
     if (failure && draft && !sending) refuse(failure);
+    else if (note && !sending) refuse(note);
     draw();
   };
   const edit = (key) => {

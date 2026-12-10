@@ -193,6 +193,24 @@ test('a refusal keeps the draft, shows the localized server message and clears i
   assert.equal(f.row(3), '❯ 留着');
 });
 
+test('a message the service holds or cannot confirm clears the draft, is not resent and says so', async (context) => {
+  for (const [stage, key] of [
+    ['pending', 'cli:localInput.pending'],
+    ['unknown', 'cli:localInput.unknown'],
+  ]) {
+    const f = await fixture(context);
+    f.service.submit = () =>
+      Promise.resolve({ type: 'response', ok: true, terminal: { delivery: { stage } } });
+    await f.remote(classic());
+    await f.send('交给服务端\r');
+    assert.equal(f.submits().length, 1);
+    // The draft is gone; the notice sits under an empty prompt line until it times out.
+    assert.equal(f.row(3).trimEnd(), '❯');
+    const shown = Array.from({ length: 10 }, (_, row) => f.row(row)).join('\n');
+    assert.ok(shown.includes(t(key)), `${stage}: ${shown}`);
+  }
+});
+
 test('a menu hides a multi-line draft, restores covered rows, and routes keys until a new prompt returns', async (context) => {
   const f = await fixture(context);
   await f.remote(classic());

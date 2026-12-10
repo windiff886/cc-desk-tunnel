@@ -435,6 +435,8 @@ export type Resources = {
     };
     localInput: {
       tooLong: '草稿超过 {{count}} 字，请缩短后再发送。';
+      pending: '终端还没就绪，消息由服务端保管，就绪后自动发出。';
+      unknown: '终端没确认收到这条消息，服务端不会重发，请看一眼终端。';
     };
     sessions: {
       device: '（{{name}}）';
@@ -5079,6 +5081,8 @@ export type Messages = {
   'cli:settings.claude.installing': Record<string, never>;
   'cli:settings.claude.notDone': Record<string, never>;
   'cli:localInput.tooLong': { count: Value };
+  'cli:localInput.pending': Record<string, never>;
+  'cli:localInput.unknown': Record<string, never>;
   'cli:sessions.device': { name: Value };
   'cli:sessions.none': Record<string, never>;
   'cli:sessions.noneHere': Record<string, never>;

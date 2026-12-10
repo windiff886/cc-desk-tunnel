@@ -1,4 +1,5 @@
 import { localEditor } from './local-input.mjs';
+import { t } from './i18n.mjs';
 
 // What a terminal program may have switched on in this terminal and not switched off when the connection ended:
 // a hidden cursor, bracketed paste, focus and mouse reports, the keyboard protocols, the alternate screen.
@@ -63,9 +64,18 @@ export async function relay(
   };
   const editor =
     localInput && input.isTTY && output.isTTY
-      ? localEditor(output, size(output), forward, (text) =>
-          service.request({ type: 'terminal.send', sessionId, terminalId: shown.terminalId, text }),
-        )
+      ? localEditor(output, size(output), forward, async (text) => {
+          const response = await service.request({
+            type: 'terminal.send',
+            sessionId,
+            terminalId: shown.terminalId,
+            text,
+          });
+          // The service holds a message the CLI was not ready for, and never resends one it may have written.
+          const stage = response?.terminal?.delivery?.stage;
+          if (stage === 'pending') return { notice: t('cli:localInput.pending') };
+          if (stage === 'unknown') return { notice: t('cli:localInput.unknown') };
+        })
       : undefined;
   const type = (data) => {
     if (shown.terminalId) (editor?.read ?? forward)(String(data));
