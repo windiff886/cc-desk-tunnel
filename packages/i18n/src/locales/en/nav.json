@@ -141,5 +141,14 @@
   "unquietThisDevice": "Notify here again",
   "deviceQuiet": "Not notifying for “{{name}}” here; click to resume",
   "quietDevice": "Don’t notify for “{{name}}” here",
-  "unquietDevice": "Notify for “{{name}}” here"
+  "unquietDevice": "Notify for “{{name}}” here",
+  "runtime": {
+    "title": "Choose the runtime",
+    "heading": "New turns go to",
+    "tui": "Claude Code terminal",
+    "tuiDetail": "The interactive Claude Code; the terminal opens when you need to decide",
+    "sdk": "Agent SDK",
+    "sdkDetail": "Runs through the Agent SDK; questions and approvals are answered in the conversation",
+    "unavailable": "The offline simulation has no Claude Code, only the Agent SDK"
+  }
 }

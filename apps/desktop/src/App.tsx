@@ -2472,6 +2472,18 @@ export function App({
               setMenu({ kind: 'device', deviceId: device.id, name: device.name, ...position })
             }
             footer={quotaFooter}
+            // The service's page in a browser shows the runtime; only a desktop window switches it.
+            runtime={{
+              mode: state.runtime,
+              tuiAvailable: state.adapter === 'claude-code',
+              set: browser
+                ? undefined
+                : (runtime) => {
+                    void act(async () => {
+                      await client.request({ type: 'runtime.set', runtime });
+                    });
+                  },
+            }}
           />
           <main className="workspace">
             {currentError && (

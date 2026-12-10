@@ -766,6 +766,49 @@ dialog:has(.release-notes) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* The brand doubles as the runtime switch: the name, and under it where new turns go. */
+.sidebar-brand .brand-runtime {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  margin: -4px 0 -4px -6px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 18px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.sidebar-brand .brand-runtime:hover,
+.sidebar-brand .brand-runtime[aria-expanded='true'] {
+  background: var(--hover);
+}
+.sidebar-brand .brand-runtime:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.brand-runtime .brand-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.brand-runtime .brand-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.brand-runtime .brand-mode svg {
+  width: 13px;
+  height: 13px;
+}
 .side-action {
   display: flex;
   align-items: center;

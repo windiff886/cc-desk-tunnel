@@ -2965,6 +2965,15 @@ export type Resources = {
     deviceQuiet: '这里不提醒“{{name}}”的会话，点击恢复';
     quietDevice: '这里不提醒“{{name}}”的会话';
     unquietDevice: '恢复提醒“{{name}}”的会话';
+    runtime: {
+      title: '选择运行方式';
+      heading: '新的一轮交给';
+      tui: 'Claude Code 终端';
+      tuiDetail: '原版交互式 Claude Code，需要你决定时弹出终端';
+      sdk: 'Agent SDK';
+      sdkDetail: '通过 Agent SDK 运行，对话界面直接回答提问与审批';
+      unavailable: '离线模拟没有 Claude Code，只能用 Agent SDK';
+    };
   };
   schedules: {
     file: {
@@ -6726,6 +6735,13 @@ export type Messages = {
   'nav:deviceQuiet': { name: Value };
   'nav:quietDevice': { name: Value };
   'nav:unquietDevice': { name: Value };
+  'nav:runtime.title': Record<string, never>;
+  'nav:runtime.heading': Record<string, never>;
+  'nav:runtime.tui': Record<string, never>;
+  'nav:runtime.tuiDetail': Record<string, never>;
+  'nav:runtime.sdk': Record<string, never>;
+  'nav:runtime.sdkDetail': Record<string, never>;
+  'nav:runtime.unavailable': Record<string, never>;
   'schedules:file.key': Record<string, never>;
   'schedules:file.guide.intro': Record<string, never>;
   'schedules:file.guide.reload': Record<string, never>;

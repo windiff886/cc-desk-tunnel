@@ -1949,6 +1949,19 @@ async function tuiFixture(t: TestContext, overrides: Partial<ServerOptions> = {}
 const onPty = { skip: process.platform === 'win32' };
 
 test(
+  'a service with Claude Code starts in its default TUI until a desktop switches, and the switch survives restarts',
+  onPty,
+  async (t) => {
+    const { f, desktop } = await tuiFixture(t, { defaultRuntime: 'tui' });
+    assert.equal(desktop.ready.runtime, 'tui');
+    const switched = await desktop.request({ type: 'runtime.set', runtime: 'sdk' });
+    assert.ok(switched.type === 'response' && switched.ok);
+    await f.restart();
+    assert.equal((await f.connect(device, true)).ready.runtime, 'sdk');
+  },
+);
+
+test(
   'TUI starts on demand without a viewer, imports the late tail, and attaches only one PTY',
   onPty,
   async (t) => {

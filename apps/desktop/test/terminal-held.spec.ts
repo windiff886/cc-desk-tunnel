@@ -100,7 +100,8 @@ test('a session a terminal of ccdt holds says where and what the terminal does, 
           events,
         });
       // Closed, the terminal's turns are recorded before the answer: the session is free by then.
-      if (message.type === 'terminal.send') typed.push(message);
+      // The window sends a message; the service decides it goes to the terminal holding the session.
+      if (message.type === 'message.send') typed.push(message);
       if (message.type === 'terminal.close') {
         closed = message;
         send({ type: 'session.updated', session: held() });
@@ -134,7 +135,7 @@ test('a session a terminal of ccdt holds says where and what the terminal does, 
   await input.press('Enter');
   await expect(input).toHaveValue('');
   expect(typed).toMatchObject([
-    { type: 'terminal.send', sessionId: session.id, terminalId: runId, text: '这里写的，发到终端' },
+    { type: 'message.send', sessionId: session.id, text: '这里写的，发到终端' },
   ]);
 
   send({ type: 'session.updated', session: held('waiting') });

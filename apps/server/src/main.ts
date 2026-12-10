@@ -21,6 +21,8 @@ const { options, native, port } = environmentConfig(
 // The help, as Markdown, where the image and the server bundle put it (scripts/help-markdown.mjs).
 const help = fileURLToPath(new URL('../help', import.meta.url));
 if (options.claude && existsSync(join(help, 'en', 'index.md'))) options.claude.help = help;
+// New turns go to the interactive Claude Code until a desktop client switches to the Agent SDK.
+if (options.claude) options.defaultRuntime ??= 'tui';
 const programDir = process.env.PROXY_PROGRAM_DIR;
 // The files of the service's configuration, which its own variables name before they are cleared: what it was
 // started with, its certificate and the provider's settings.

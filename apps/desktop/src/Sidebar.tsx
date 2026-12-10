@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { projectOf } from '@cc-desk-tunnel/protocol';
-import type { Project, Session } from '@cc-desk-tunnel/protocol';
+import type { Project, RuntimeMode, Session } from '@cc-desk-tunnel/protocol';
 import { localeOf, useT } from './i18n.ts';
 import type { T } from './i18n.ts';
 import type { ConnectedDevice } from './client.ts';
@@ -27,6 +27,7 @@ import { ago, pathKey, projectName } from './paths.ts';
 import { setPrefs, setQuietDevice, toggled, usePrefs } from './prefs.ts';
 import { IconButton } from './ui.tsx';
 import { terminalState } from './RunStatus.tsx';
+import { Menu } from './ui.tsx';
 import type { MenuPosition } from './ui.tsx';
 import HelpLink from './HelpLink.tsx';
 
@@ -82,6 +83,7 @@ export default function Sidebar({
   projectMenu,
   deviceMenu,
   footer,
+  runtime,
 }: {
   localProjects?: boolean;
   sessions: Session[];
@@ -114,8 +116,12 @@ export default function Sidebar({
   // Opens actions for another computer listed in the sidebar.
   deviceMenu?: (device: { id: string; name: string }, position: MenuPosition) => void;
   footer?: ReactNode;
+  // Where new turns go, for every session: the interactive Claude Code or the Agent SDK. Only a desktop
+  // window may switch it, and only where the service runs Claude Code; elsewhere it is shown, not offered.
+  runtime?: { mode: RuntimeMode; tuiAvailable: boolean; set?: (mode: RuntimeMode) => void };
 }) {
   const t = useT();
+  const [runtimeMenu, setRuntimeMenu] = useState<MenuPosition | null>(null);
   const prefs = usePrefs();
   const [search, setSearch] = useState('');
   const [searching, setSearching] = useState(false);
@@ -360,7 +366,47 @@ export default function Sidebar({
   return (
     <aside className="sidebar" ref={aside}>
       <div className="sidebar-brand">
-        <span className="brand">CC Desk Tunnel</span>
+        {runtime ? (
+          <button
+            type="button"
+            className="brand brand-runtime"
+            aria-haspopup="menu"
+            aria-expanded={!!runtimeMenu}
+            title={t('nav:runtime.title')}
+            onClick={(event) => {
+              const box = event.currentTarget.getBoundingClientRect();
+              setRuntimeMenu(runtimeMenu ? null : { x: box.left, y: box.bottom + 4 });
+            }}
+          >
+            <span className="brand-name">CC Desk Tunnel</span>
+            <span className="brand-mode">
+              {t(runtime.mode === 'tui' ? 'nav:runtime.tui' : 'nav:runtime.sdk')}
+              <ChevronDown aria-hidden="true" />
+            </span>
+          </button>
+        ) : (
+          <span className="brand">CC Desk Tunnel</span>
+        )}
+        {runtime && runtimeMenu && (
+          <Menu
+            label={t('nav:runtime.title')}
+            heading={t('nav:runtime.heading')}
+            {...runtimeMenu}
+            onClose={() => setRuntimeMenu(null)}
+            items={(['tui', 'sdk'] as const).map((mode) => ({
+              label: t(mode === 'tui' ? 'nav:runtime.tui' : 'nav:runtime.sdk'),
+              detail:
+                mode === 'tui' && !runtime.tuiAvailable
+                  ? t('nav:runtime.unavailable')
+                  : t(mode === 'tui' ? 'nav:runtime.tuiDetail' : 'nav:runtime.sdkDetail'),
+              checked: runtime.mode === mode,
+              disabled: !runtime.set || (mode === 'tui' && !runtime.tuiAvailable),
+              run: () => {
+                if (mode !== runtime.mode) runtime.set?.(mode);
+              },
+            }))}
+          />
+        )}
         <NoticeBell
           notifications={notifications}
           open={select}

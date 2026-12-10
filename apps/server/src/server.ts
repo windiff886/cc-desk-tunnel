@@ -65,6 +65,7 @@ import type {
   TerminalWait,
   Fragment,
   QueueItem,
+  RuntimeMode,
   ServerMessage,
   Session,
   TerminalControl,
@@ -342,6 +343,8 @@ export type ServerOptions = {
   stepMs?: number;
   allowedOrigins?: string[];
   claude?: ClaudeOptions;
+  // The runtime until a desktop client chooses one. Without a native adapter it is always SDK.
+  defaultRuntime?: RuntimeMode;
   tunnel?: TunnelOptions;
   tls?: { cert: Buffer; key: Buffer };
   reverseProxy?: boolean;
@@ -390,7 +393,12 @@ export function createProxyServer(options: ServerOptions) {
     broadcast({ type: 'session.queue', sessionId, queue }, sessionId);
     broadcast({ type: 'session.updated', session: store.get(sessionId).session });
   });
-  let runtime = readRuntime(store.directory);
+  // The service's default applies only where it runs Claude Code: the simulation has no interactive
+  // CLI to default to, and refuses a switch to one (see setRuntime).
+  let runtime: RuntimeMode = readRuntime(
+    store.directory,
+    options.claude ? options.defaultRuntime : undefined,
+  );
   const usage = new UsageLog(store.database);
   usage.attribute((sessionId) => {
     try {

@@ -29,6 +29,9 @@ function directory(t: TestContext) {
 test('the global runtime defaults to SDK, survives rereads and fails closed on invalid saved state', (t) => {
   const path = directory(t);
   assert.equal(readRuntime(path), 'sdk');
+  assert.equal(readRuntime(path, 'tui'), 'tui');
+  writeRuntime(path, 'sdk');
+  assert.equal(readRuntime(path, 'tui'), 'sdk');
   writeRuntime(path, 'tui');
   assert.equal(readRuntime(path), 'tui');
   writeRuntime(path, 'sdk');

@@ -155,6 +155,13 @@
 - 基于 `e6ce2bc`，保留上游队列的 `0.3.29 → 35`；TUI 端、服务端与 `ccdt` 一起升到 `0.3.30 / 36`。队列通过 `routeTurn` 按全局设定分流；托管 PTY 的队列按轮推进，不等进程退出。停止、失败或结果未知时暂停，已写出不重放；`ccdt -p --queue` 用条目 ID 查终端回执。
 - 托管终端沿用上游 Claude Code 的 `terminal` 槽位并请求经典渲染器。自动投递只在 2.1.321 / 2.1.341 的阶段 2 隔离实验中验证过；2.1.340 和其他版本应单独验证，锁定已验证版本留待后续。移植后在允许环回且禁止外网的环境复跑 `npm test` 与下文两条 CLI 实验。
 
+- 已提交 `9f4a317`（分支 `dev/gui-tui-runtime-v2`，推到用户自己的仓库，不向上游提）。Claude 沙箱外复验：`npm test` 1284 项 0 失败；两版 CLI 实验全部通过。
+
+### 阶段 3：进行中（2026-12-10，Claude 自己做，Codex 额度用完）
+
+- 已完成：侧栏左上角的 CC Desk Tunnel 变成运行方式开关（`apps/desktop/src/Sidebar.tsx`），下面一行写当前去向，点开菜单选“Claude Code 终端”或“Agent SDK”；离线模拟里 TUI 一项禁用并说明原因；浏览器里的服务端页面只显示不切换。服务端带 Claude Code 时默认 TUI（`main.ts` 设 `defaultRuntime`，`readRuntime` 用它作缺省；保存过的选择优先），没有原生适配器时一律 SDK。测试：`runtime.test.ts`、`server.test.ts` 新增默认值用例，`apps/desktop/test/runtime-switch.spec.ts` 用模拟服务验证开关和截图（`.local/screenshots/运行方式/`）。
+- 待做：草稿与重试界面打磨、需要人决定时的通知、模型/effort/权限改动对托管终端的生效策略、多窗口与输入法、在服务端用 2.1.340 跑实验、真人在桌面客户端实测。
+
 ### 下一步：真人实测（用户在笔记本前操作）
 1. 启动本地真实服务端（在 CC Desk Tunnel 会话里直接运行 `services run`，不经 ssh）：
    ```
