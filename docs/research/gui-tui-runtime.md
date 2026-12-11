@@ -1,5 +1,7 @@
 # 图形客户端的第二种运行方式：Claude Code TUI
 
+> **2026-12-11 搁置。** 用户认为在图形客户端里做 TUI 审批太复杂，决定不再推进：本分支只作存档，日常换回官方 0.3.28，`ccdt` 只保留本地打字（分支 `dev/ccdt-local-input`）。最后一次实验是用钩子代替终端里的审批、提问和表单，脚本为 `scripts/experiments/tui-hook-decisions.mjs`、`tui-hook-decide.mjs` 和 `tui-hook-elicitation-mcp.mjs`。结论：普通审批和提问可以完全交给钩子；计划批准只能拒绝；MCP 表单可由钩子作答，但不能和终端同时作答。
+
 2026-12-10 立项。起因：图形客户端的每一轮经官方 Agent SDK 运行（入口标记 `sdk-ts`），社区多处实测这类入口消耗 5 小时额度比交互式 CLI 快约 1.5–3 倍（anthropics/claude-code#97074 等，本仓库 #136、#294、#390）。`ccdt` 已经能在服务端的伪终端里运行原版交互式 CLI，但要另开系统终端。
 
 ## 目标与边界
